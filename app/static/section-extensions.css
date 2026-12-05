@@ -1,0 +1,15 @@
+.sa-sections-config{border:1px solid var(--border,#34455f);border-radius:12px;background:rgba(64,93,133,.08);padding:16px;display:flex;flex-direction:column;gap:12px}
+.sa-section-help p{margin:6px 0 0}.sa-section-default,.sa-section-file-row{display:flex;flex-direction:column;gap:5px}
+.sa-section-default input,.sa-section-file-row input{width:100%;max-width:360px;border:1px solid #425775;border-radius:8px;padding:10px;background:#131f32;color:inherit;font:inherit}
+.sa-section-default small{font-size:12px;opacity:.8}.sa-file-sections{display:flex;flex-direction:column;gap:10px}
+.sa-section-file-row{display:grid;grid-template-columns:minmax(150px,1fr) minmax(180px,360px);align-items:center;gap:12px;font-size:13px}
+.sa-section-file-row span{overflow-wrap:anywhere}.sa-section-summary{display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:12px 15px;margin-bottom:14px;border:1px solid #425775;border-radius:10px;background:rgba(85,122,175,.12)}
+.sa-section-summary>div{display:flex;flex-wrap:wrap;gap:8px}.sa-section-present,.sa-section-missing{border-radius:7px;padding:5px 9px;font-size:12px;font-weight:600;background:#204e42;color:#d4f7dc}
+.sa-section-missing{background:#66303c;color:#ffe1e4}.sa-docx-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0}
+.sa-docx-viewport{width:100%;height:min(74vh,900px);border:1px solid #465b77;border-radius:8px;background:#e9edf4;overflow:auto;color:#1d2837;font:15px/1.6 'Segoe UI',Arial,sans-serif}
+.sa-docx-page{background:white;max-width:816px;min-height:1056px;margin:22px auto;padding:52px 60px;box-shadow:0 3px 24px #283e5822;overflow-wrap:anywhere}
+.sa-docx-page p{margin:0 0 13px;white-space:pre-wrap}.sa-docx-page h1,.sa-docx-page h2,.sa-docx-page h3,.sa-docx-page h4{line-height:1.3;margin:18px 0 10px}
+.sa-docx-page h1{font-size:24px}.sa-docx-page h2{font-size:20px}.sa-docx-page h3{font-size:18px}.sa-docx-page h4{font-size:16px}
+.sa-docx-page table{border-collapse:collapse;width:100%;margin:14px 0}.sa-docx-page td{border:1px solid #a7afba;vertical-align:top;padding:8px}.sa-docx-page td p{margin:0 0 5px}
+.sa-docx-page img{max-width:100%;height:auto;display:block;margin:10px auto}
+@media(max-width:650px){.sa-section-file-row{grid-template-columns:1fr}.sa-docx-page{padding:22px 20px;width:calc(100% - 12px);margin:6px auto}}

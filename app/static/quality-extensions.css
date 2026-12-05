@@ -1,0 +1,15 @@
+/* Current source freshness is distinct from manually approved changes. */
+.pill.most_recent {
+  color: #96ecc1;
+  background: rgba(24, 141, 80, .20);
+  border-color: rgba(48, 191, 105, .48);
+}
+.sa-delete-all-warning { margin-top: 12px; gap: 14px; }
+.sa-delete-all-warning input {
+  padding: 12px; border-radius: 8px;
+  border: 1px solid var(--border, #51627c);
+  background: var(--surface, #142034);
+  color: var(--text, #e8eff9);
+  width: 100%;
+}
+.sa-delete-all-warning code { user-select: all; }

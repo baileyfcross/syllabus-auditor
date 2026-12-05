@@ -180,6 +180,59 @@ def _locate_instructor_field(blocks, alternative_headings=None):
     return None
 
 
+# A wildcard is meaningful only when explicitly written at the END of a
+# configured heading, separated by whitespace: "Grading *", "Student **".
+# Formatting stars at the beginning of template text remain decoration.
+HEADING_CONNECTORS = {'and', 'or', 'the', 'of', 'for', 'a', 'an', 'to', 'in', 'on', 'with', 'at', 'by'}
+
+
+def _heading_words(value):
+    return [word for word in letters(str(value).replace('&', ' and ')).split()
+            if word not in HEADING_CONNECTORS]
+
+
+def _wildcard_pattern(heading):
+    raw = re.sub(r'^[\s*#•\-_]+', '', str(heading or '')).strip()
+    found = re.fullmatch(r'(.+?\S)\s+(\*{1,8})\s*', raw)
+    if not found:
+        return None
+    anchor = _heading_words(found.group(1))
+    return (anchor, len(found.group(2))) if anchor else None
+
+
+def _locate_wildcard_heading(blocks, heading, is_alias=False):
+    """Count content words, ignoring *only* grammatical linking words.
+
+    A heading must start with all explicit tokens, in order. Wildcards match
+    between one and N additional significant words. No substring or body fuzzy
+    matches are accepted. This deliberately supports `Student **` matching
+    `Student Materials and Textbooks` (two significant trailing words).
+    """
+    pattern = _wildcard_pattern(heading)
+    if not pattern:
+        return None
+    explicit, slots = pattern
+    best = None
+    for i, block in enumerate(blocks):
+        raw = str(block.get('text') or '').strip()
+        if not raw or len(raw) > 125 or '\n' in raw:
+            continue
+        # A table row with multiple values or a body sentence isn't a heading.
+        if block.get('kind') == 'table' or ' | ' in raw:
+            continue
+        if not _heading_like(raw, block.get('kind', 'paragraph')):
+            continue
+        words = _heading_words(_heading_line(raw))
+        trailing = len(words) - len(explicit)
+        if words[:len(explicit)] != explicit or not 1 <= trailing <= slots:
+            continue
+        candidate = {'text':raw, 'location':block.get('location', ''),
+                     'score':.99, 'index':i, 'alias_match':is_alias}
+        if best is None or i < best['index']:
+            best = candidate
+    return best
+
+
 def _locate_heading(blocks, heading, alternative_headings=None):
     """Find the actual printed heading, not a fuzzy paragraph or nearby text.
 
@@ -191,6 +244,18 @@ def _locate_heading(blocks, heading, alternative_headings=None):
             'instructor', 'course instructor', 'instructor name',
             'name of instructor', 'instructor of record'}:
         return _locate_instructor_field(blocks, alternative_headings)
+    # Wildcards are explicit patterns, never fuzzy search terms or arbitrary
+    # regexes. Try each declared heading/alias independently.
+    for pattern, is_alias in [(heading, False)] + [
+            (alias, True) for alias in (alternative_headings or [])
+            if isinstance(alias, str) and alias.strip()]:
+        if _wildcard_pattern(pattern):
+            found = _locate_wildcard_heading(blocks, pattern, is_alias)
+            if found:
+                return found
+    # A wildcard pattern must not fall back to ordinary fuzzy matching.
+    if _wildcard_pattern(heading):
+        return None
     names=[(heading, False)]+[(v, True) for v in (alternative_headings or []) if isinstance(v,str) and v.strip()]
     wanted=[(letters(_heading_line(name).replace('&',' and ')),alias) for name,alias in names if letters(_heading_line(name).replace('&',' and '))]
     best=None
@@ -252,7 +317,8 @@ def _check_text(name,expected,mode,blocks,severity,category,req_id=None,variants
     variants=variants or []
     # A template heading is a labeled structural element. Never allow fuzzy
     # body matches or AI navigation to claim that the heading was found.
-    found=(_locate_heading(blocks,name,heading_aliases) if mode=='heading' else
+    found=(_locate_heading(blocks,name,heading_aliases) if mode=='heading' or
+           (mode=='present' and _wildcard_pattern(name)) else
            locate_content(blocks,name,expected,keywords,mode,category,use_ai=use_ai))
     alias_found=found if found and found.get('alias_match') else None
     loc=found['location'] if found else ''
@@ -295,8 +361,113 @@ def _check_text(name,expected,mode,blocks,severity,category,req_id=None,variants
 # human-readable course title. Compare their values independently, using a
 # single title/header code occurrence rather than combining unrelated mentions.
 COURSE_IDENTIFIER = re.compile(
-    r'(?<![A-Za-z0-9])(?P<prefix>[A-Za-z]{2,5})\s*[-\u2013\u2014 ]\s*'
+    r'(?<![A-Za-z0-9])(?P<prefix>[A-Za-z]{2,5})\s*[-\u2013\u2014 ]?\s*'
     r'(?P<number>\d{3,4}[A-Za-z]?)(?![A-Za-z0-9])', re.I)
+
+# `ADS 171-301`, `ADS171-302`, `ADS-171 301`, plus shared multi-section
+# headings such as `ADS 171-301/302` are syllabus identifiers, not catalog
+# course-number or title components.
+SECTION_AFTER_CODE = re.compile(r'^\s*[-\u2013\u2014]\s*(\d{3})(?!\d)')
+SECTION_CONTINUATION = re.compile(r'^\s*(?:[,/&+]\s*|(?:and|or)\s+)(\d{3})(?!\d)', re.I)
+SECTIONS_LABEL = re.compile(r'\bsections?\s*(?:[:#]\s*|[-\u2013]\s*)?((?:\d{3}(?:\s*(?:,|/|&|and)\s*\d{3})+)|\d{3})\b', re.I)
+
+
+def _section_values_in_line(raw, expected_code=''):
+    """Yield (3-digit section, starting offset) from course-header evidence.
+
+    Unrelated three-digit identifiers, telephone numbers, credits and dates are
+    never treated as sections. A label like `Sections: 301, 302` is acceptable
+    only alongside a recognized course in the early syllabus header.
+    """
+    code_match = COURSE_IDENTIFIER.fullmatch(str(expected_code or '').strip())
+    for found in COURSE_IDENTIFIER.finditer(raw):
+        if found.group('prefix').upper() in NOT_COURSE_PREFIXES:
+            continue
+        if code_match and (found.group('prefix').upper() != code_match.group('prefix').upper()
+                or found.group('number').upper() != code_match.group('number').upper()):
+            continue
+        suffix = raw[found.end():]
+        first = SECTION_AFTER_CODE.match(suffix)
+        if not first:
+            continue
+        yield first.group(1), found.end() + first.start(1)
+        cursor = first.end()
+        while cursor < len(suffix):
+            extra = SECTION_CONTINUATION.match(suffix[cursor:])
+            if not extra:
+                break
+            yield extra.group(1), found.end() + cursor + extra.start(1)
+            cursor += extra.end()
+
+
+def detect_course_sections(blocks, course_code=''):
+    """Return ordered unique sections and original evidence locations.
+
+    Look only in the document header. A section label is associated with the
+    course only after an actual course identifier is present nearby.
+    """
+    found = {}
+    header = blocks[:45]
+    code_seen = False
+    expected_code = COURSE_IDENTIFIER.fullmatch(str(course_code or '').strip())
+    excluded_codes = NOT_COURSE_PREFIXES | {'AND', 'OR', 'THE', 'FOR', 'WITH', 'SECTIONS', 'SECTION'}
+    for i, block in enumerate(header):
+        raw = str(block.get('text') or '')
+        for line in raw.replace(' | ', '\n').splitlines():
+            for course_match in COURSE_IDENTIFIER.finditer(line):
+                if course_match.group('prefix').upper() in excluded_codes:
+                    continue
+                if expected_code and (course_match.group('prefix').upper() != expected_code.group('prefix').upper()
+                        or course_match.group('number').upper() != expected_code.group('number').upper()):
+                    continue
+                code_seen = True
+                break
+            for section, offset in _section_values_in_line(line, course_code):
+                found.setdefault(section, block.get('location',''))
+            if code_seen and i < 25:
+                for group in SECTIONS_LABEL.finditer(line):
+                    for sec in re.findall(r'(?<!\d)\d{3}(?!\d)', group.group(1)):
+                        found.setdefault(sec, block.get('location',''))
+    return found
+
+
+def _section_findings(blocks, course_code='', expected_sections=None):
+    identified = detect_course_sections(blocks, course_code)
+    summary = []
+    if identified:
+        summary = [_finding('course_sections', 'Course sections', 'document',
+                            'passed', 'info', observed=', '.join(identified),
+                            location=next(iter(identified.values())),
+                            reason='Section numbers identified in the syllabus header.',
+                            confidence=1, evidence={'sections': list(identified)})]
+    if not expected_sections:
+        return summary  # Sections are optional unless an expectation exists.
+    expected = []
+    for section in expected_sections:
+        value = str(section).strip()
+        if re.fullmatch(r'\d{3}',value) and value not in expected:
+            expected.append(value)
+    checks = [_finding('section_'+value,
+                       'Section '+value+(' (Missing)' if value not in identified else ''),
+                       'document','passed' if value in identified else 'failed',
+                       'warning', expected=value,
+                       observed=value if value in identified else 'Missing',
+                       location=identified.get(value,''),
+                       reason='Section located in syllabus header.' if value in identified
+                       else 'Missing: expected section was not found in the syllabus header.',
+                       confidence=1 if value in identified else 0,
+                       evidence={'identified_sections':list(identified)})
+              for value in expected]
+    return summary + checks
+
+
+def _title_equivalence(value):
+    """Normalize course-level Roman numerals only at the end of a title."""
+    tokens = letters(value).split()
+    if tokens:
+        romans = {'i':'1', 'ii':'2', 'iii':'3', 'iv':'4', 'v':'5'}
+        tokens[-1] = romans.get(tokens[-1],tokens[-1])
+    return ' '.join(tokens)
 
 
 def _course_identifier_findings(course, blocks):
@@ -385,6 +556,11 @@ def _check_course_title(expected, blocks, source_url='', course=None):
         # Restrict location to the beginning of the syllabus, except for
         # explicitly labeled title fields which can occur in a cover table.
         lines = [line.strip() for line in original.replace(' | ', '\n').splitlines() if line.strip()]
+        # Retain a course-code-plus-title table row as one title-bearing line.
+        # Splitting `ADS 171-301 | Architectural CAD 1` at the pipe loses the
+        # direct association between the catalog course ID and its title.
+        if '|' in original and COURSE_IDENTIFIER.match(original):
+            lines.insert(0, original.strip())
         for line in lines:
             labeled = bool(label.match(line))
             if i > 29 and not labeled:
@@ -396,9 +572,19 @@ def _check_course_title(expected, blocks, source_url='', course=None):
             # the title in the same heading (e.g. CSC-220 Foundations...).
             code_at_start = COURSE_IDENTIFIER.match(cleaned)
             if code_at_start:
-                # PDF headings commonly read "CIS 130, Fundamentals of the
-                # Internet". The comma is a separator, not part of the title.
-                cleaned = cleaned[code_at_start.end():].lstrip(' ,:|–—-;\t').strip()
+                # A three-digit section AFTER the course number belongs to
+                # the identifier, not to the title: ADS171-301 | CAD 1.
+                remainder = cleaned[code_at_start.end():]
+                section = SECTION_AFTER_CODE.match(remainder)
+                if section:
+                    remainder = remainder[section.end():]
+                    # Handle a multi-section header: 301/302 | Title.
+                    while True:
+                        continuation = SECTION_CONTINUATION.match(remainder)
+                        if not continuation:
+                            break
+                        remainder = remainder[continuation.end():]
+                cleaned = remainder.lstrip(' ,:|–—-;\t').strip()
             # A bare "Course Title" label is not a course title.
             if not cleaned or letters(cleaned) in ('title', 'course title', 'course name'):
                 continue
@@ -442,9 +628,11 @@ def _check_course_title(expected, blocks, source_url='', course=None):
         # field even when its wording does not match the catalog reference.
         _, block, found_text = min(code_titles,key=lambda item:item[0])
         score = similarity(found_text,value)
-        if letters(found_text)==compact_expected:
+        if _title_equivalence(found_text)==_title_equivalence(value):
             result='passed'
-            explanation='The syllabus course title matches the selected catalog course title.'
+            explanation=('The syllabus course title matches the selected catalog title.'
+                         if letters(found_text)==compact_expected else
+                         'The syllabus course title matches after Roman/Arabic numeral normalization.')
             if course is not None and not course.get('last_verified_at'):
                 result='review'
                 explanation+=' The stored catalog reference has not been independently verified against its official source.'
@@ -487,6 +675,10 @@ def audit_document(extracted,requirements,course=None,template=None,use_ai=True)
         return code,findings
     if extracted.get('ocr_pages') and any(x<0 for x in extracted['ocr_pages']):
         findings.append(_finding('ocr','OCR coverage','document','review','warning',reason='OCR was not available for one or more image-based pages. Some text may be missing.'))
+    # Section detection is independent of catalog title, and never changes the
+    # stored course code. Expected sections are optional per audit upload.
+    findings.extend(_section_findings(blocks, (course or {}).get('code') or code,
+                                      extracted.get('expected_sections')))
     if course:
         # Validate identifier components individually, independent of title.
         findings.extend(_course_identifier_findings(course, blocks))

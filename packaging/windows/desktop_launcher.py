@@ -1,8 +1,8 @@
 """Syllabus Auditor Windows desktop entry point.
 
-Runs the existing FastAPI backend *inside this process* on a random loopback port
-and presents the local application in a native Windows WebView2 window. Nothing
-is opened in the user's default browser. The hosted web app is unchanged.
+Runs the existing FastAPI backend inside this process on a random loopback
+port and presents it in a native Edge WebView2 window.  Desktop-only feature
+routes are registered before the server starts.
 """
 from __future__ import annotations
 
@@ -27,12 +27,7 @@ def bundled_root() -> Path:
 
 
 def ensure_app_import_path() -> Path:
-    """Make the source package importable when this file runs as a script.
-
-    `python packaging/windows/desktop_launcher.py` puts packaging/windows on
-    sys.path, *not* the project root. Frozen PyInstaller builds use its embedded
-    module importer, so we leave its import path alone.
-    """
+    """Make the source package importable when the launcher runs as a script."""
     if getattr(sys, "frozen", False):
         return bundled_root()
     root = Path(__file__).resolve().parents[2]
@@ -59,7 +54,7 @@ def configure_runtime(port: int) -> tuple[Path, Path]:
     os.environ["SA_DESKTOP_BOOTSTRAP_SECRET"] = secrets.token_urlsafe(48)
     os.environ["SA_HOST"] = HOST
     os.environ["SA_PORT"] = str(port)
-    os.environ["SA_SECURE_COOKIES"] = "false"  # Only loopback; hosted mode keeps HTTPS.
+    os.environ["SA_SECURE_COOKIES"] = "false"
 
     ocr = root / "tesseract"
     if (ocr / "tesseract.exe").is_file():
@@ -74,7 +69,6 @@ def configure_runtime(port: int) -> tuple[Path, Path]:
 
 
 def select_port() -> int:
-    # Avoid conflicts with a developer's localhost:8765 web server and other apps.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((HOST, 0))
         return int(sock.getsockname()[1])
@@ -109,7 +103,7 @@ def singleton_mutex():
     handle = kernel.CreateMutexW(None, False, "Local\\SyllabusAuditorDesktop")
     if not handle:
         raise OSError("Could not create desktop application mutex")
-    if kernel.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+    if kernel.GetLastError() == 183:
         kernel.CloseHandle(ctypes.c_void_p(handle))
         error_message("Syllabus Auditor is already running.\nSwitch to its existing application window.")
         return False
@@ -128,10 +122,9 @@ def await_server(server, thread: threading.Thread, port: int, timeout: float = 3
 
 
 def unlock_native_window(window, secret: str, port: int) -> None:
-    """Open a secure desktop-only session without revealing a password or URL token."""
     from app.desktop_auth import bootstrap_script, password_required
     if password_required():
-        return  # Explicit startup lock: display the normal password form.
+        return
     script = bootstrap_script(secret, port)
     for _ in range(50):
         try:
@@ -153,10 +146,12 @@ def main() -> int:
         port = select_port()
         _, data_dir = configure_runtime(port)
         desktop_secret = os.environ["SA_DESKTOP_BOOTSTRAP_SECRET"]
-        # Source launches need the project root on sys.path; frozen builds use
-        # PyInstaller's embedded modules. Configure data paths before app import.
         ensure_app_import_path()
         from app.main import app
+        # Register section-check configuration and protected DOCX preview.
+        # Keep all original routes; this is an additive desktop extension.
+        from app.feature_extensions import register
+        register(app)
         import uvicorn
         import webview
 
@@ -173,7 +168,6 @@ def main() -> int:
         window = webview.create_window(TITLE, f"http://{HOST}:{port}/",
                                        width=1360, height=860, min_size=(960, 620),
                                        text_select=True, confirm_close=False)
-        # The WebView uses the OS-provided Edge WebView2 engine; no extra browser window.
         webview.start(func=lambda: unlock_native_window(window, desktop_secret, port),
                       gui="edgechromium", debug=False)
         return 0
