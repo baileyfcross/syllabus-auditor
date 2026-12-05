@@ -2,7 +2,7 @@
 
 Notable changes to Syllabus Auditor are recorded here. This changelog documents intended release contents; build artifacts and public availability must be verified separately.
 
-## [1.2.0] - Unreleased
+## [1.2.0] - 12/4/26
 
 ### Added
 
