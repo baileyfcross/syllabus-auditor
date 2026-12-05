@@ -1,7 +1,7 @@
 """Evidence-first syllabus validation: deterministic verdicts, AI-assisted navigation."""
 import re, json
 from rapidfuzz import fuzz
-from .documents import infer_course_code
+from .documents import infer_course_code, NOT_COURSE_PREFIXES
 from .ai import ai
 
 HEADINGS={
@@ -70,50 +70,108 @@ def _finding(code,title,category,status,severity,expected='',observed='',locatio
         'expected':expected,'observed':observed,'location':location,'explanation':reason,'source_url':url,
         'confidence':round(confidence,2),'evidence_json':json.dumps(evidence or {}),'requirement_id':requirement_id}
 
-def _section_heading_alias(blocks, alternative_headings):
-    """Find an approved alternate section *heading* without matching a body mention.
+def _heading_line(value):
+    """Strip decoration without treating arbitrary section body text as a label."""
+    value = str(value or '').strip()
+    value = re.sub(r'^[\s*#•\-_]+', '', value)
+    value = re.sub(r'[\s:*#\-_]+$', '', value)
+    return value.strip()
 
-    DOCX headings are marked explicitly; plain text and PDFs do not preserve
-    styles, so permit short standalone heading-like lines in those formats.
-    An alias is navigation evidence, never a substitute for exact body text.
+
+def _heading_like(value, kind):
+    """PDFs have no style metadata; accept short standalone label-shaped lines."""
+    label = _heading_line(value)
+    if not label or len(label) > 125 or len(label.split()) > 15:
+        return False
+    if re.search(r'[.!?]\s*$', label):
+        return False
+    # Explicit Word heading, all-caps heading, or a short phrase (PDF line).
+    return kind in ('heading', 'paragraph') and (
+        kind == 'heading' or
+        label.endswith(':') or
+        label.upper() == label or
+        len(label.split()) <= 12
+    )
+
+
+def _locate_heading(blocks, heading, alternative_headings=None):
+    """Find the actual printed heading, not a fuzzy paragraph or nearby text.
+
+    Permits a heading wrapped across 2 adjacent PDF lines, provided they are
+    on the same page. Evidence is only the heading itself and its true location.
+    No AI choice can promote a different passage into a passed heading.
     """
-    approved=[]
-    for alias in alternative_headings or []:
-        if not isinstance(alias,str): continue
-        normalized=letters(alias.replace('&',' and '))
-        if normalized: approved.append(normalized)
-    if not approved:return None
-    found=[]
-    for i,block in enumerate(blocks):
-        original=str(block.get('text') or '').strip()
-        first=original.splitlines()[0].strip() if original else ''
-        if not first or len(first)>110 or len(first.split())>15 or first.endswith(('.', '!', '?')):continue
-        value=letters(first.replace('&',' and '))
-        if not value:continue
-        score=max((fuzz.ratio(value,a)/100 for a in approved),default=0)
-        if score<.90:continue
-        # Prefer exact alias headings and explicitly styled document headings.
-        if score<.99 and block.get('kind') not in ('heading','paragraph'):
-            continue
-        joined=original
-        if len(original)<125:
-            joined+='\n'+'\n'.join(x.get('text','') for x in blocks[i+1:i+5])
-        found.append({'text':joined[:3500],'location':block.get('location',''),
-                      'score':score,'index':i,'alias_match':True})
-    return max(found,key=lambda item:(item['score'], -item['index']),default=None)
+    names=[(heading, False)]+[(v, True) for v in (alternative_headings or []) if isinstance(v,str) and v.strip()]
+    wanted=[(letters(_heading_line(name).replace('&',' and ')),alias) for name,alias in names if letters(_heading_line(name).replace('&',' and '))]
+    best=None
+    # Placeholder-style labels in the institutional master template (e.g.
+    # "INSTRUCTOR: [ ]") require the label, NOT an empty response. An actual
+    # syllabus may have "Instructor: Harrison Russell" on the same line.
+    placeholder_labels=set()
+    for name,_alias in names:
+        placeholder=re.fullmatch(r'\s*[\*#•\-]*\s*([^:\n]{2,100}):\s*(?:\[\s*\]|\(\s*\)|_{2,})\s*',str(name))
+        if placeholder:
+            placeholder_labels.add(letters(placeholder.group(1)))
+    for i,b in enumerate(blocks):
+        original=str(b.get('text') or '').strip()
+        if not original or '\n' in original and len(original)>200:continue
+        kind=b.get('kind','paragraph')
+        if not _heading_like(original,kind):continue
+        # Validate actual label BEFORE its colon, preserving the filled-in
+        # value as observed evidence. Never pass a random mention of the word.
+        actual_label=re.match(r'^\s*[\*#•\-]*\s*([^:\n]{2,100})\s*:\s*(.*)$',original)
+        if actual_label and letters(actual_label.group(1)) in placeholder_labels:
+            candidate={'text':original, 'location':b.get('location',''),
+                       'score':.99,'index':i,'alias_match':False}
+            if best is None or (.99,-i)>(best['score'],-best['index']):best=candidate
+        forms=[original]
+        # PDF extraction often splits a long approved heading in half.
+        if (b.get('page') is not None and i+1<len(blocks)
+                and blocks[i+1].get('page')==b.get('page')
+                and blocks[i+1].get('kind')=='paragraph'
+                and _heading_like(blocks[i+1].get('text',''),'paragraph')):
+            forms.append(original+' '+str(blocks[i+1].get('text') or '').strip())
+        for raw in forms:
+            clean=letters(_heading_line(raw).replace('&',' and '))
+            if not clean:continue
+            for target,alias in wanted:
+                # Permit placeholder brackets following a heading, as in
+                # 'INSTRUCTOR: [ ]'. Avoid punctuation-only false positives.
+                matches=clean==target or clean.startswith(target+' ') and (
+                    len(clean)-len(target)<=10 and all(x in ('n','a','tbd') for x in clean[len(target):].split()))
+                if matches:
+                    score=1.0 if clean==target else .98
+                elif (len(target)>=12 and len(clean)>=12 and
+                      .75<=len(clean)/len(target)<=1.35 and
+                      fuzz.ratio(clean,target)/100 >= .94):
+                    score=fuzz.ratio(clean,target)/100
+                else:continue
+                candidate={'text':raw.strip(), 'location':b.get('location',''),
+                           'score':score,'index':i,'alias_match':alias}
+                if best is None or (score,-i)>(best['score'],-best['index']):best=candidate
+    return best
+
+
+def _section_heading_alias(blocks, alternative_headings):
+    """Backward-compatible helper used by template alias matching."""
+    if not alternative_headings:return None
+    match=_locate_heading(blocks,'',alternative_headings)
+    return match if match and match.get('alias_match') else None
 
 def _check_text(name,expected,mode,blocks,severity,category,req_id=None,variants=None,keywords='',source_url='',use_ai=True,heading_aliases=None):
     variants=variants or []
-    alias_found=_section_heading_alias(blocks,heading_aliases)
-    found=alias_found or locate_content(blocks,name,expected,keywords,mode,category,use_ai=use_ai)
+    # A template heading is a labeled structural element. Never allow fuzzy
+    # body matches or AI navigation to claim that the heading was found.
+    found=(_locate_heading(blocks,name,heading_aliases) if mode=='heading' else
+           locate_content(blocks,name,expected,keywords,mode,category,use_ai=use_ai))
+    alias_found=found if found and found.get('alias_match') else None
     loc=found['location'] if found else ''
     observed=found['text'] if found else ''
     confidence=found.get('ai_confidence',found['score']) if found else 0
     if not expected and mode not in ('present','heading'):
         return _finding(name,name,category,'review',severity,expected,observed,loc,'The required reference text has not been configured.',source_url,confidence,requirement_id=req_id)
     if mode=='heading':
-        head=found and max((similarity(line,name) for line in observed.split('\n')[:2]),default=0)
-        passed=bool(found and (found.get('alias_match') or found['score']>=.82 or head>=.82))
+        passed=bool(found and found['score']>=.94)
         return _finding(name,name,category,'passed' if passed else 'failed',severity,expected,observed,loc,
             ('Recognized an approved alternative section heading.' if alias_found else 'Recognized section heading.') if passed else 'Required template heading not found.',source_url,confidence,requirement_id=req_id)
     if mode=='present':
@@ -174,6 +232,8 @@ def _course_identifier_findings(course, blocks):
                 continue
             for found in COURSE_IDENTIFIER.finditer(line):
                 prefix, number = found.group('prefix').upper(), found.group('number').upper()
+                if prefix in NOT_COURSE_PREFIXES or re.fullmatch(r'20\d{2}', number):
+                    continue  # e.g. FALL 2026 is the semester, not the course
                 labeled = bool(label.match(line))
                 heading = block.get('kind') == 'heading'
                 # One code on a short, early title line is strong evidence.
@@ -226,6 +286,8 @@ def _check_course_title(expected, blocks, source_url='', course=None):
     compact_expected = letters(value)
     candidates = []
     mismatched = []
+    code_titles = []
+    catalog_code = COURSE_IDENTIFIER.fullmatch(str((course or {}).get('code') or '').strip())
     for i, block in enumerate(blocks[:60]):
         original = str(block.get('text') or '').strip()
         if not original:
@@ -244,7 +306,9 @@ def _check_course_title(expected, blocks, source_url='', course=None):
             # the title in the same heading (e.g. CSC-220 Foundations...).
             code_at_start = COURSE_IDENTIFIER.match(cleaned)
             if code_at_start:
-                cleaned = cleaned[code_at_start.end():].lstrip(' :|–—-').strip()
+                # PDF headings commonly read "CIS 130, Fundamentals of the
+                # Internet". The comma is a separator, not part of the title.
+                cleaned = cleaned[code_at_start.end():].lstrip(' ,:|–—-;\t').strip()
             # A bare "Course Title" label is not a course title.
             if not cleaned or letters(cleaned) in ('title', 'course title', 'course name'):
                 continue
@@ -254,6 +318,14 @@ def _check_course_title(expected, blocks, source_url='', course=None):
                 not re.search(r'[.!?]\s*$', cleaned) and len(cleaned.split()) <= 17)
             if not looks_like_title:
                 continue
+            # The code-plus-title line is itself title evidence even if the
+            # title is significantly different from the selected catalog.
+            # This is stronger evidence than a fuzzy match to an unrelated
+            # header later in the document.
+            if (code_at_start and catalog_code and i < 20 and
+                code_at_start.group('prefix').upper()==catalog_code.group('prefix').upper() and
+                code_at_start.group('number').upper()==catalog_code.group('number').upper()):
+                code_titles.append((i,block,cleaned))
             text = letters(cleaned)
             # Compare the *title* rather than scoring against the words "Course title".
             if re.search(r'(?<![a-z0-9])' + re.escape(compact_expected) + r'(?![a-z0-9])', text):
@@ -275,6 +347,24 @@ def _check_course_title(expected, blocks, source_url='', course=None):
                 if letters(next_text) == compact_expected:
                     candidates.append((1., i+1, blocks[i+1], next_text))
 
+    if code_titles:
+        # A matching code near the beginning identifies the syllabus title
+        # field even when its wording does not match the catalog reference.
+        _, block, found_text = min(code_titles,key=lambda item:item[0])
+        score = similarity(found_text,value)
+        if letters(found_text)==compact_expected:
+            result='passed'
+            explanation='The syllabus course title matches the selected catalog course title.'
+            if course is not None and not course.get('last_verified_at'):
+                result='review'
+                explanation+=' The stored catalog reference has not been independently verified against its official source.'
+        else:
+            result='review' if score>=.70 else 'failed'
+            explanation='The course title was located after the course identifier, but its wording differs from the catalog. Confirm the title manually.'
+        return _finding('catalog_title','Course title','catalog',result,'warning',
+            value,found_text,block.get('location',''),explanation,source_url,score,
+            evidence={'catalog_course_code':(course or {}).get('code',''),
+                      'catalog_academic_year':(course or {}).get('academic_year','')})
     if candidates:
         score, _, block, found_text = sorted(candidates, key=lambda row:(row[0], -row[1]), reverse=True)[0]
         if score >= .98:
@@ -340,6 +430,17 @@ def audit_document(extracted,requirements,course=None,template=None,use_ai=True)
         except Exception: sections=[]
         for section in sections:
             if not section.get('required'): continue
+            # The official course description is already checked above using
+            # the selected catalog reference. A second template heading check
+            # for the same item creates duplicate/conflicting findings.
+            # If no catalog description exists, keep the structural check.
+            heading_name=letters(section.get('heading',''))
+            if (course and str(course.get('description') or '').strip() and
+                    heading_name in ('catalog description',
+                                     'catalog description including prerequisites',
+                                     'course description',
+                                     'course description including prerequisites')):
+                continue
             mode=section.get('mode','heading')
             if mode not in ('exact','semantic','heading','present'):mode='heading'
             expected=section.get('expected_text','') if mode in ('exact','semantic') else ''

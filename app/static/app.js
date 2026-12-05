@@ -1,6 +1,6 @@
 /* Syllabus Auditor SPA: dependency-free, same-origin and CSP-friendly. */
 'use strict';
-const S={user:null,route:'dashboard',inst:0,detail:null,selectedFinding:null,files:[],poll:null,activeJob:null,dataset:[],q:'',catalogSubject:'',catalogSearch:'',desktop:false,desktopPasswordRequired:false};
+const S={user:null,route:'dashboard',inst:0,detail:null,selectedFinding:null,files:[],poll:null,activeJob:null,dataset:[],q:'',catalogSubject:'',catalogSearch:'',desktop:false,desktopPasswordRequired:false,missingCourses:[],missingPrompted:false,catalogSelections:new Map(),catalogImportView:null,pdfPreview:null};
 const $=id=>document.getElementById(id);
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const attr=v=>esc(v);
@@ -25,9 +25,48 @@ async function api(url,opt={}){
  return resp.headers.get('content-type')?.includes('application/json')?resp.json():resp.blob();
 }
 function notify(message,type=''){const elt=document.createElement('div');elt.className='toast '+type;elt.textContent=message;$('toast').appendChild(elt);setTimeout(()=>elt.remove(),4500)}
-function modal(html){$('modalContent').innerHTML=html;$('modal').showModal()}
-function closeModal(){$('modal').close()}
+function modal(html){const dialog=$('modal');dialog.classList.remove('sa-import-confirm');$('modalContent').innerHTML=html;if(!dialog.open)dialog.showModal()}
+function closeModal(){S.pdfPreview=null;$('modal').classList.remove('sa-document-modal','sa-import-confirm');$('modalContent').innerHTML='';$('modal').close()}
 function modalHead(title){return `<div class="modal-title sa-toolbar tw:flex tw:items-center tw:justify-between tw:gap-3"><h2 id="modalTitle">${esc(title)}</h2>${aButton(icon('close'),'modal-close','','ghost small')}</div>`}
+// Render original PDF pages securely inside the existing desktop window.
+// Page images use the authenticated localhost API; no external browser,
+// embedded PDF plugin, public URL, or third-party service is required.
+async function openOriginalPdfViewer(id){
+ const info=await api(`/api/audits/${id}/original-pdf`);
+ if(!info.pages)throw Error('The original PDF has no readable pages.');
+ S.pdfPreview={id,page:1,pages:info.pages,zoom:1};
+ $('modal').classList.add('sa-document-modal');
+ modal(modalHead('Original PDF')+
+ `<div class="sa-pdf-toolbar" role="toolbar" aria-label="PDF page navigation">
+  ${aButton('Previous page','pdf-previous')}<strong id="sa-pdf-count" aria-live="polite"></strong>
+  ${aButton('Next page','pdf-next')}<span class="sa-pdf-toolbar-spacer"></span>
+  ${aButton('−','pdf-zoom-out','','small')}<span id="sa-pdf-zoom" aria-live="polite"></span>
+  ${aButton('+','pdf-zoom-in','','small')}
+  ${aButton(icon('download')+' Download original','pdf-download')}
+ </div>
+ <div class="sa-pdf-viewport" id="sa-pdf-viewport"><div class="sa-pdf-loading" id="sa-pdf-loading">Loading original PDF page…</div><img id="sa-pdf-page" alt="Original PDF page" hidden></div>`);
+ showOriginalPdfPage();
+}
+function showOriginalPdfPage(){
+ const p=S.pdfPreview;
+ if(!p)return;
+ const previous=document.querySelector('[data-act="pdf-previous"]');
+ const next=document.querySelector('[data-act="pdf-next"]');
+ if(previous)previous.disabled=p.page<=1;
+ if(next)next.disabled=p.page>=p.pages;
+ $('sa-pdf-count').textContent=`Page ${p.page} of ${p.pages}`;
+ $('sa-pdf-zoom').textContent=`${Math.round(p.zoom*100)}%`;
+ const img=$('sa-pdf-page'), loading=$('sa-pdf-loading');
+ img.hidden=true;loading.hidden=false;loading.textContent='Loading original PDF page…';
+ const requested=`/api/audits/${p.id}/original-pdf/${p.page}?zoom=${(1.35*p.zoom).toFixed(2)}`;
+ img.onload=()=>{if(!S.pdfPreview||S.pdfPreview.id!==p.id)return;
+   img.hidden=false;loading.hidden=true;img.style.width=`${Math.round(100*p.zoom)}%`;};
+ img.onerror=()=>{if(!S.pdfPreview||S.pdfPreview.id!==p.id)return;
+   loading.hidden=false;loading.textContent='Unable to render this PDF page. Try a lower zoom level or download the original.';};
+ img.alt=`Original PDF page ${p.page} of ${p.pages}`;
+ img.src=requested;
+}
+
 function input(name,label,value='',type='text',hint='',required=false){return `<div class="field sa-field tw:flex tw:flex-col tw:gap-2"><label for="f-${esc(name)}">${esc(label)}</label><input id="f-${esc(name)}" name="${esc(name)}" type="${type}" value="${attr(value)}" ${required?'required':''}/>${hint?`<span class="hint">${esc(hint)}</span>`:''}</div>`}
 function textarea(name,label,value='',hint='',required=false){return `<div class="field sa-field tw:flex tw:flex-col tw:gap-2"><label for="f-${esc(name)}">${esc(label)}</label><textarea id="f-${esc(name)}" name="${esc(name)}" ${required?'required':''}>${esc(value)}</textarea>${hint?`<span class="hint">${esc(hint)}</span>`:''}</div>`}
 function selectField(name,label,options,value=''){return `<div class="field sa-field tw:flex tw:flex-col tw:gap-2"><label for="f-${esc(name)}">${esc(label)}</label><select id="f-${esc(name)}" name="${esc(name)}">${options.map(o=>`<option value="${attr(o[0])}" ${String(o[0])===String(value)?'selected':''}>${esc(o[1])}</option>`).join('')}</select></div>`}
@@ -69,7 +108,10 @@ async function renderCheck(){
  const institutions=S.institutions||[],inst=needInstitution();if(!inst){$('content').innerHTML=noInst();return}
  const ts=await api('/api/templates?institution_id='+inst); const jobs=await api('/api/jobs');
  const defaultTemplate=ts.find(t=>t.active&&t.is_default)?.id||0;
- $('content').innerHTML=sectionIntro('Check Syllabi','Upload individual syllabi or ZIP archives of syllabus folders, then inspect compliance findings.')+aiBanner(S.user.ai)+
+ const missing=isAdmin()?await api('/api/audits/missing-courses?institution_id='+inst):[];
+ if(isAdmin())S.missingCourses=missing;
+ const notice=missing.length?`<div class="status-banner warn sa-missing-banner"><div><strong>${missing.length} course reference(s) missing.</strong><p class="tiny">Find the course prefix in the official catalog, then select the exact course number to add.</p></div>${aButton('Review missing courses','missing-courses-prompt','','primary')}</div>`:'';
+ $('content').innerHTML=sectionIntro('Check Syllabi','Upload individual syllabi or ZIP archives of syllabus folders, then inspect compliance findings.')+aiBanner(S.user.ai)+notice+
  `<div class="panel panel-pad"><form id="upload-form" class="stack"><div class="form-row">${selectField('institution_id','Institution',institutions.map(i=>[i.id,i.name]),inst)}${selectField('template_id','Master template',[['0','Institution rules only'],...ts.filter(x=>x.active).map(t=>[t.id,`${t.name} (v${t.version})${t.is_default?' · Default':''}`])],defaultTemplate)}</div>${input('academic_year','Academic year',institutions.find(i=>i.id===inst)?.academic_year||'','text','e.g. 2026-2027; this selects the appropriate catalog reference')}
  <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Select document files"><span class="big-icon">${icon('upload')}</span><h3>Drop your course syllabi here</h3><p>DOCX, PDF, UTF-8 TXT, or ZIP of these files · 25 MB per document · 100 documents / 200 MB expanded per batch</p><button type="button" id="file-choose" class="btn primary">Browse files</button><input type="file" id="file-upload" multiple accept=".pdf,.docx,.txt,.zip" hidden></div><div class="flex justify-between" style="align-items:flex-start"><div id="chosen-files" class="muted tiny">No files selected</div><button class="btn primary" type="submit">${icon('scan')} Run syllabus checks</button></div></form></div>`+
  `<div class="section-bar"><h2>Recent batches</h2></div><div class="panel">${table(['Batch','Institution','Progress','Status',''],jobs.slice(0,25).map(j=>`<tr><td>#${j.id}<br/><small>${prettyDate(j.created_at)}</small></td><td>${esc(j.institution_name)}</td><td>${j.finished} / ${j.total}<div class="progress" style="margin-top:6px"><span style="width:${j.total?j.finished/j.total*100:0}%"></span></div></td><td>${pill(j.status)}</td><td>${aButton('Details','job-view',`data-id="${j.id}"`)}</td></tr>`))}</div>`;
@@ -84,9 +126,12 @@ function reportActions(a){
  (canManageAudit(a)&&['complete','error','interrupted'].includes(a.status)?aButton('Rerun checks','rerun-audit',`data-id="${a.id}"`):'')+
  (canManageAudit(a)&&!['queued','running'].includes(a.status)?aButton('Delete','delete-syllabus',`data-series="${series}" data-id="${a.id}"`):'')+'</div>';
 }
-async function renderAudits(){let d=await api('/api/audits'+(S.inst?'?institution_id='+S.inst:''));S.dataset=d;
+async function renderAudits(){let [d,missing]=await Promise.all([api('/api/audits'+(S.inst?'?institution_id='+S.inst:'')),api('/api/audits/missing-courses'+(S.inst?'?institution_id='+S.inst:''))]);S.dataset=d;S.missingCourses=missing;
  const rows=d.map(a=>`<tr><td><a href="#syllabus/${a.series_id||a.id}" class="filename">${esc(a.filename)}</a><br/><small>${esc(a.course_code||'Unidentified')}${a.revision_count>1?` · ${a.revision_count} checks in history`:''}</small></td><td>${esc(a.academic_year||'-')}</td><td>${pill(compliance(a))}</td><td><span class="pill passed">${a.passed} passed</span> <span class="pill failed">${a.failed} failed</span> <span class="pill review">${a.review} original review</span>${a.status==='complete'?`<br><small>${a.pending_findings} pending · ${a.reviewed_findings} reviewed${a.approved_at?' · Approved':''}</small>`:''}</td><td>${prettyDate(a.completed_at||a.created_at)}</td><td>${reportActions(a)}</td></tr>`);
- $('content').innerHTML=sectionIntro('Audit Results','One row per syllabus; reruns are kept in its revision history.',aButton(icon('download')+' Export CSV','download-csv')+aButton(icon('plus')+' New audit','go-check','','primary'))+`<div class="panel">${table(['Document','Academic year','Status','Latest findings','Last checked',''],rows)}</div>`;
+ const eligible=d.some(a=>canManageAudit(a)&&['complete','error','interrupted'].includes(a.status));
+ const missingBanner=isAdmin()&&missing.length?`<div class="status-banner warn sa-missing-banner"><div><strong>${missing.length} course reference${missing.length===1?' is':'s are'} missing from the local catalog.</strong><p class="tiny">Search the official catalog and review each course before adding it, then rerun checks to use the new references.</p></div>${aButton('Review missing courses','missing-courses-prompt','','primary')}</div>`:'';
+ $('content').innerHTML=sectionIntro('Audit Results','One row per syllabus; reruns are kept in its revision history.',aButton(icon('download')+' Export CSV','download-csv')+(eligible?aButton(icon('refresh')+' Rerun all checks','rerun-all-audits','','primary'):'')+aButton(icon('plus')+' New audit','go-check'))+missingBanner+`<div class="panel">${table(['Document','Academic year','Status','Latest findings','Last checked',''],rows)}</div>`;
+ if(isAdmin()&&missing.length&&!S.missingPrompted){S.missingPrompted=true;showMissingCoursePrompt();}
 }
 function renderRevisionHistory(history,selectedId){
  const items=history.revisions;
@@ -99,6 +144,12 @@ function renderRevisionHistory(history,selectedId){
 }
 async function renderAuditDetail(id){let [data,history]=await Promise.all([api('/api/audits/'+id),api('/api/audits/'+id+'/history')]);S.detail=data;
  const a=data.audit,findings=data.findings,review=data.review_summary;
+ let missingReference=null;
+ if(isAdmin()&&a.course_code&&a.status==='complete'){
+   const missing=await api('/api/audits/missing-courses?institution_id='+a.institution_id);
+   missingReference=missing.find(c=>c.audit_ids.includes(a.id))||null;
+   if(missingReference)S.missingCourses=missing;
+ }
  const archived=history.current_audit_id!==a.id;S.detail.archived=archived;if(!S.selectedFinding || !findings.some(f=>f.id===S.selectedFinding))S.selectedFinding=findings[0]?.id||null;
  const chosen=findings.find(f=>f.id===S.selectedFinding);
  const outstanding=findings.filter(f=>f.status!=='passed'&&!f.accepted&&!f.dismissed);
@@ -107,7 +158,8 @@ async function renderAuditDetail(id){let [data,history]=await Promise.all([api('
  const docHTML=blocks.length?blocks.slice(0,2500).map((b,i)=>`<div class="docblock" id="doc-${i}" data-location="${attr(b.location)}"><small>${esc(b.location)}</small>${esc(b.text)}</div>`).join(''):empty('Text preview is not available');
  const focus=chosen?.location||'';
  $('content').innerHTML=sectionIntro('Review Syllabus',`${a.filename} · ${a.course_code||'Unknown course'} · ${a.academic_year||'Unspecified academic year'} · Check #${history.revisions.find(x=>x.id===a.id)?.revision_number||1} of ${history.revisions.length}`,aButton('Back to results','go-audits')+aButton(icon('download')+' PDF report','report-pdf',`data-id="${a.id}"`)+aButton('DOCX report','report-docx',`data-id="${a.id}"`)+(canManageAudit(a)&&!archived&&['complete','error','interrupted'].includes(a.status)?aButton('Rerun checks','rerun-audit',`data-id="${a.id}"`):'')+(canManageAudit(a)&&!['queued','running'].includes(a.status)&&!history.revisions.some(x=>['queued','running'].includes(x.status))?aButton('Delete syllabus','delete-syllabus',`data-id="${a.id}" data-series="${history.series_id}"`,'danger'): ''))+
- `${archived?`<div class="status-banner warn" style="margin-bottom:16px"><strong>Viewing an earlier check.</strong> This is an archived snapshot. ${aButton('View latest check','open-syllabus',`data-series="${history.series_id}"`)}</div>`:''}
+ `${missingReference?`<div class="status-banner warn sa-missing-banner"><div><strong>${esc(missingReference.code)} is not in the local course catalog for ${esc(a.academic_year||'this year')}.</strong><p class="tiny">Search the official catalog and review its course details to improve future syllabus comparisons.</p></div>${aButton('Find or add course','missing-courses-prompt','','primary')}</div>`:''}
+ ${archived?`<div class="status-banner warn" style="margin-bottom:16px"><strong>Viewing an earlier check.</strong> This is an archived snapshot. ${aButton('View latest check','open-syllabus',`data-series="${history.series_id}"`)}</div>`:''}
  ${renderRevisionHistory(history,a.id)}
  <div class="grid metrics" style="margin-bottom:18px">${stat('Passed checks',review.passed,'check','Original verified checks')}${stat('Pending warnings',review.pending_warnings,'alert','Not yet reviewed')}${stat('Pending failures',review.pending_failed,'shield','Not yet reviewed')}${stat('Pending review',review.pending_review,'eye','Not yet reviewed')}</div>
  <div class="panel panel-pad review-progress" style="margin-bottom:18px"><div class="split-header"><h2>Review progress</h2>${a.approved_at?pill('approved'):pill(review.remaining?'review':'ready')}</div>
@@ -115,7 +167,7 @@ async function renderAuditDetail(id){let [data,history]=await Promise.all([api('
  <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="${review.actionable}" aria-valuenow="${review.reviewed}" aria-label="Findings reviewed"><span style="width:${review.actionable?Math.round(review.reviewed/review.actionable*100):100}%"></span></div>
  ${a.approved_at?`<div class="status-banner" style="margin-top:12px">${icon('check')} <div><strong>Syllabus approved</strong><br><small>Approved ${prettyDate(a.approved_at)}. The approved file includes an approval record and any documented amendments or waivers.</small></div></div><div class="actions" style="margin-top:13px">${aButton(icon('download')+' Download approved syllabus','download-approved',`data-id="${a.id}"`,'primary')}</div>`:
  `<div class="actions review-action-buttons" style="margin-top:13px">${!archived?aButton(icon('right')+' Next unreviewed','next-unreviewed',`${outstanding.length?'':'disabled title="All findings reviewed"'}`,'small'):''}${canManageAudit(a)&&!archived&&a.status==='complete'?aButton('Approve syllabus','approve-audit',`data-id="${a.id}" ${review.remaining?'disabled title="Review all outstanding findings first"':''}`,'primary'):''}</div><p class="tiny muted" style="margin-top:8px">${review.remaining?'Review or dismiss each outstanding finding to enable approval.':'Review is complete. Approval saves a separate syllabus copy with a record of decisions.'} Accepted corrections are applied to DOCX text only when safely matched. Other accepted changes appear as documented amendments.</p>`}</div>`+
- `<div class="actions" style="margin-bottom:17px">${a.filetype==='.pdf'?aButton('Open original PDF','open-original',`data-id="${a.id}"`):aButton('Download original','open-original',`data-id="${a.id}"`)} ${a.filetype==='.docx'?aButton('Download accepted corrections','corrected',`data-id="${a.id}"`):''} ${a.job_id?aButton('Batch ZIP','batch-zip',`data-id="${a.job_id}"`):''} ${a.course_code?aButton('Compare previous audit','compare-audit',`data-id="${a.id}"`):''}</div>`+
+ `<div class="actions" style="margin-bottom:17px">${a.filetype==='.pdf'?aButton('View original PDF','open-original',`data-id="${a.id}"`):aButton('Download original','open-original',`data-id="${a.id}"`)} ${a.filetype==='.docx'?aButton('Download accepted corrections','corrected',`data-id="${a.id}"`):''} ${a.job_id?aButton('Batch ZIP','batch-zip',`data-id="${a.job_id}"`):''} ${a.course_code?aButton('Compare previous audit','compare-audit',`data-id="${a.id}"`):''}</div>`+
  `<div class="audit-detail"><div class="panel audit-issues"><div class="panel-head audit-findings-head"><h2>Validation findings</h2><span class="pill">${review.remaining} pending / ${findings.length} total</span></div><div class="issue-nav">${issueButtons||empty('No findings')}</div></div><div class="panel"><div class="panel-head"><h2>Document extraction</h2><span class="tag">Original locations preserved</span></div><div class="docviewer" id="docviewer">${docHTML}</div></div><div class="panel inspection" id="inspector">${inspector(chosen)}</div></div>`;
  if(focus)focusLocation(focus);
 }
@@ -173,14 +225,16 @@ function isMyOCC(raw){try{return /\/Student\/Courses(?:\/Search)?\/?$/i.test(new
 const MYOCC_URL='https://colss-prod.ec.sunyocc.edu/Student/Courses';
 function isOCCProfile(cfg){try{const host=new URL(cfg.catalog_url||'').hostname.toLowerCase();return host==='sunyocc.edu'||host.endsWith('.sunyocc.edu')||String(cfg.short_name||'').trim().toUpperCase()==='OCC'}catch{return String(cfg.short_name||'').trim().toUpperCase()==='OCC'}}
 function acalogFallbackUrl(cfg){return isMyOCC(cfg.catalog_url||'')?(isOCCProfile(cfg)?'https://catalog.sunyocc.edu/content.php?catoid=15&navoid=755':''):cfg.catalog_url||''}
-async function renderCatalog(){let inst=needInstitution();if(!inst){$('content').innerHTML=noInst();return}let [rows,imports]=await Promise.all([api('/api/courses?institution_id='+inst),api('/api/catalog-imports?institution_id='+inst)]);S.dataset=rows;const cfg=S.institutions.find(i=>i.id===inst);
+async function renderCatalog(){let inst=needInstitution();if(!inst){$('content').innerHTML=noInst();return}let [rows,imports,missing]=await Promise.all([api('/api/courses?institution_id='+inst),api('/api/catalog-imports?institution_id='+inst),api('/api/audits/missing-courses?institution_id='+inst)]);S.dataset=rows;if(isAdmin())S.missingCourses=missing;const cfg=S.institutions.find(i=>i.id===inst);
  const subjects=[...new Set(rows.map(c=>String(c.code||'').split('-')[0].toUpperCase()).filter(Boolean))].sort();
  const subject=subjects.includes(S.catalogSubject)?S.catalogSubject:'';
  const query=S.catalogSearch.trim().toUpperCase();
+ const missingNotice=isAdmin()&&missing.length?`<div class="status-banner warn sa-missing-banner"><div><strong>${missing.length} course reference(s) not yet stored locally.</strong><p class="tiny">Review the available courses under each subject prefix and choose the matching course number.</p></div>${aButton('Review missing courses','missing-courses-prompt','','primary')}</div>`:'';
+ const malformedCatalog=String(cfg.catalog_url||'').includes('/Student/Student/Courses')?`<div class="status-banner warn"><div><strong>The saved MyOCC catalog URL appears incorrect.</strong><p>Change it in Institution settings to <code>${esc(MYOCC_URL)}</code>. Prefix-based searches use the corrected MyOCC address automatically.</p></div>${aButton('Edit institution','inst-edit',`data-id="${cfg.id}"`,'small')}</div>`:'';
  const filtered=rows.filter(c=>(!subject||c.code.toUpperCase().startsWith(subject+'-'))&&(!query||[c.code,c.title,c.description].some(v=>String(v||'').toUpperCase().includes(query))));
  $('content').innerHTML=sectionIntro('Course Catalog','Maintain approved course metadata by institution and catalog year.',isAdmin()?aButton(icon('plus')+' Add course','course-add','','primary')+aButton(icon('search')+' Discover course','course-discover')+aButton(icon('globe')+' Bulk Import Catalog','catalog-import-start','','primary')+aButton(icon('download')+' Browser Capture Import','catalog-browser-start'):'')+
  `<div class="status-banner" style="margin-bottom:18px">${icon('globe')} <div><strong>Official catalog:</strong> ${cfg.catalog_url?`<a target="_blank" rel="noopener" href="${attr(cfg.catalog_url)}">${esc(cfg.catalog_url)}</a>`:'Not configured. Open Settings to add an official catalog URL.'}<br/><small>Reference content remains unverified until it is confirmed against the official source.</small></div></div>`+
- `<div class="section-bar"><h2>Catalog imports</h2></div><div class="panel">${table(['Scan','Year','Found','Status',''],imports.map(j=>`<tr><td>#${j.id} · ${prettyDate(j.created_at)}</td><td>${esc(j.academic_year)}</td><td>${j.courses_found} / ${j.pages_scanned} pages</td><td>${pill(j.status)}</td><td>${aButton('View results','catalog-import-view',`data-id="${j.id}"`)}</td></tr>`))}</div>`+
+ `${malformedCatalog}${missingNotice}<div class="section-bar"><h2>Catalog imports</h2></div><div class="panel">${table(['Scan','Year','Found','Status',''],imports.map(j=>`<tr><td>#${j.id} · ${prettyDate(j.created_at)}</td><td>${esc(j.academic_year)}</td><td>${j.courses_found} / ${j.pages_scanned} pages</td><td>${pill(j.status)}</td><td>${aButton('View results','catalog-import-view',`data-id="${j.id}"`)}</td></tr>`))}</div>`+
  `<div class="section-bar"><h2>Course records</h2><div class="actions"><span class="muted tiny">${filtered.length} shown of ${rows.length} saved</span>${isAdmin()&&rows.length?aButton('Delete all course records','course-delete-all',`data-count="${rows.length}"`,'danger'):''}</div></div>`+
  `<form id="catalog-record-filter" class="catalog-filters"><div class="field sa-field tw:flex tw:flex-col tw:gap-2"><label for="catalog-subject-filter">Subject code</label><select id="catalog-subject-filter" name="subject"><option value="">All subjects</option>${subjects.map(code=>`<option value="${attr(code)}" ${code===subject?'selected':''}>${esc(code)}</option>`).join('')}</select></div>${input('query','Find courses',S.catalogSearch,'search','Search course code, title, or description')}<button class="btn small" type="submit">Filter courses</button>${(subject||query)?aButton('Clear filters','catalog-record-clear'):''}</form>`+
  `<div class="panel">${table(['Course' ,'Title','Academic year','Source status','Version',''],filtered.map(c=>`<tr><td><strong>${esc(c.code)}</strong><br/><small>${esc(c.credits||'Credits not specified')} credits</small></td><td>${esc(c.title)}</td><td>${esc(c.academic_year||'Any')}</td><td>${c.last_verified_at?pill('verified'):pill('needs_review')}</td><td>v${c.version}</td><td><div class="table-actions">${aButton('Edit','course-edit',`data-id="${c.id}"`)} ${isAdmin()?aButton('Delete','course-delete',`data-id="${c.id}"`,'danger'):''} ${c.source_url?aButton('Verify source','source-verify',`data-id="${c.id}" data-type="course"`):''}</div></td></tr>`))}</div>`;
@@ -217,7 +271,105 @@ function catalogBrowserCaptureForm(){
  <div class="callout">Courses remain unverified until separately checked against their official source. You will see an import preview before accepting any changes.</div>
  ${formFooter('Preview captured courses')}</form></div>`;
 }
+function selectedCatalogIds(id){
+ if(!S.catalogSelections.has(id))S.catalogSelections.set(id,new Set());
+ return S.catalogSelections.get(id);
+}
+function updateCatalogSelectionCounter(){
+ const view=S.catalogImportView;if(!view)return;
+ const selected=selectedCatalogIds(view.id),count=$('catalog-selected-count');
+ if(count)count.textContent=`${selected.size} course${selected.size===1?'':'s'} selected across all pages`;
+ const boxes=[...document.querySelectorAll('input[data-catalog-select]')].filter(x=>!x.disabled);
+ const page=$('catalog-select-page');
+ if(page){page.checked=boxes.length>0&&boxes.every(x=>x.checked);page.indeterminate=boxes.some(x=>x.checked)&&!page.checked;}
+}
+function showMissingCoursePrompt(){
+ if(!isAdmin()||!S.missingCourses.length){notify('No missing catalog references are pending','success');return;}
+ const items=S.missingCourses;
+ modal(modalHead('Courses missing from the local catalog')+`<div class="stack"><p>The following courses are missing for the selected academic year. Choose a course to search its <strong>subject prefix first</strong>, then select the matching number from the official catalog results.</p>
+ <div class="callout">Nothing will be saved automatically. Available choices come from staged official catalog scans, and you will confirm the exact course before importing.</div>
+ <div class="sa-missing-courses">${items.slice(0,100).map(c=>`<div class="sa-missing-course"><div><strong>${esc(c.code)}</strong><span class="muted tiny">${esc(c.academic_year||'Any year')} · ${c.audit_ids.length} syllabus${c.audit_ids.length===1?'':'es'}</span></div><div class="actions">${aButton('Find '+esc(c.code.split('-')[0])+' course','missing-course-search',`data-code="${attr(c.code)}" data-institution="${c.institution_id}" data-year="${attr(c.academic_year||'')}"`,'primary small')}</div></div>`).join('')}</div>
+ ${items.length>100?`<p class="muted tiny">Showing the first 100 of ${items.length} missing references.</p>`:''}
+ <div class="form-footer">${aButton('Not now','modal-close')}</div></div>`);
+}
+async function showMissingPrefixChoices(context,force=false){
+ const {code,institution_id,year}=context;
+ const prefix=code.split('-')[0];
+ const response=await api(`/api/catalog-choices?institution_id=${institution_id}&prefix=${encodeURIComponent(prefix)}&academic_year=${encodeURIComponent(year)}`);
+ const records=response.choices||[];
+ // The reviewer explicitly requested a prefix lookup. If no staged results
+ // exist, initiate a prefix-only scan automatically rather than dead-ending.
+ if(!records.length&&!force)return scanMissingPrefix(context);
+ S.missingChoiceContext={...context,choices:records};
+ const exact=records.find(c=>c.code===code&&c.status!=='incomplete'&&c.description);
+ const options=records.map(c=>`<option value="${c.id}" ${exact?.id===c.id?'selected':''}>${esc(c.code)} · ${esc(c.title||'No title')}${c.description?'':' (incomplete)'}</option>`).join('');
+ const source=S.institutions.find(x=>x.id===institution_id)||{};
+ const suggested=exact||records[0];
+ const intro=`<p>Subject prefix: <strong>${esc(prefix)}</strong> · Required course: <strong>${esc(code)}</strong> · Academic year: <strong>${esc(year)}</strong></p>`;
+ modal(modalHead(prefix+' course catalog')+`<div class="stack">${intro}
+ <p class="tiny muted">${records.length} course(s) found under ${esc(prefix)} in saved catalog scans. Choose the exact course number from the list. Records are not verified until separately checked against their official source.</p>
+ ${records.length?`<div class="field"><label for="missing-course-number-select">Course number from ${esc(prefix)} results</label><select id="missing-course-number-select"><option value="">Select a course...</option>${options}</select></div><div class="sa-course-preview" id="missing-course-preview"></div>`:`<div class="callout">No ${esc(prefix)} course records are available in saved scans for ${esc(year)}. Search the official catalog by prefix to retrieve a new list.</div>`}
+ ${records.length&&!exact?`<div class="status-banner warn">${esc(code)} is not in this list. Run a fresh ${esc(prefix)} scan before choosing a different course number.</div>`:''}
+ ${response.truncated?'<div class="callout">More than 500 results were found. Narrow the catalog scan to this department before choosing.</div>':''}
+ <div class="form-footer">${aButton('Back','missing-courses-prompt')}${aButton('Scan '+esc(prefix)+' courses','missing-prefix-scan',`data-code="${attr(code)}" data-institution="${institution_id}" data-year="${attr(year)}"`)}${records.length?aButton('Review selected course','missing-choice-review','','primary'):''}</div></div>`);
+ const select=$('missing-course-number-select');
+ if(select){select.value=exact?String(exact.id):'';renderMissingCoursePreview();}
+}
+function renderMissingCoursePreview(){
+ const context=S.missingChoiceContext,box=$('missing-course-preview');if(!context||!box)return;
+ const value=Number($('missing-course-number-select')?.value);
+ const item=context.choices.find(c=>c.id===value);
+ box.innerHTML=item?`<div class="callout"><strong>${esc(item.code)} · ${esc(item.title)}</strong><p class="tiny muted">${esc(String(item.description||'No description available').slice(0,650))}</p>${item.source_url?`<a href="${attr(item.source_url)}" target="_blank" rel="noopener noreferrer">View official source</a>`:''}${!item.description?'<p class="tiny muted">This record is incomplete and cannot be imported until a description is found.</p>':''}</div>`:'';
+}
+function missingLookupSource(context){
+ const profile=S.institutions.find(x=>x.id===context.institution_id)||{};
+ const prefix=context.code.split('-')[0];
+ const occ=isOCCProfile(profile);
+ if(occ||isMyOCC(profile.catalog_url||''))return {seed_url:MYOCC_URL,subject_codes:prefix};
+ if(!profile.catalog_url)throw Error('Configure an approved catalog URL in institution settings first.');
+ return {seed_url:catalogSubjectUrl(profile.catalog_url,prefix),subject_codes:''};
+}
+async function scanMissingPrefix(context){
+ const prefix=context.code.split('-')[0];
+ const source=missingLookupSource(context);
+ const scan=await api('/api/catalog-imports',{method:'POST',body:{institution_id:context.institution_id,academic_year:context.year,max_pages:250,...source}});
+ modal(modalHead('Scanning '+prefix+' courses')+`<div class="stack"><p>Searching the approved catalog for the ${esc(prefix)} subject only. Course numbers will be selectable after the scan finishes.</p><div class="loading-screen sa-modal-loading"><div class="spinner"></div><span id="missing-scan-progress">Starting prefix-filtered scan...</span></div><div class="form-footer">${aButton('Close','modal-close')}</div></div>`);
+ clearInterval(S.poll);S.poll=null;
+ async function refresh(){
+   if(!$('modal').open){clearInterval(S.poll);S.poll=null;return}
+   try{
+     const result=await api('/api/catalog-imports/'+scan.id);
+     if(['ready','applied'].includes(result.status)){
+       clearInterval(S.poll);S.poll=null;await showMissingPrefixChoices(context,true);
+     }else if(['failed','interrupted'].includes(result.status)){
+       clearInterval(S.poll);S.poll=null;
+       modal(modalHead('Catalog lookup incomplete')+`<div class="stack"><p>Could not retrieve a ${esc(prefix)} course list.</p><div class="callout">${esc(result.error||'The official catalog did not return usable course descriptions.')}</div><p class="tiny muted">Use Browser Capture Import on the Course Catalog page if the institution blocks automated access.</p><div class="form-footer">${aButton('Back to missing courses','missing-courses-prompt')}${aButton('Close','modal-close')}</div></div>`);
+     }else{const label=$('missing-scan-progress');if(label)label.textContent=`Scanned ${result.pages_scanned||0} page(s), found ${result.courses_found||0} course(s).`}
+   }catch(error){clearInterval(S.poll);S.poll=null;notify(error.message,'error')}
+ }
+ await refresh();if(S.poll===null&&$('missing-scan-progress'))S.poll=setInterval(refresh,2500);
+}
+async function watchBulkRerun(jobs){
+ modal(modalHead('Rerunning all syllabus checks')+`<div class="stack" id="bulk-rerun-progress"><p class="muted">Starting the selected syllabus checks...</p></div>`);
+ clearInterval(S.poll);S.poll=null;
+ let failed=false;
+ async function refresh(){
+  try{
+   const statuses=await Promise.all(jobs.map(j=>api(`/api/jobs/${j.job_id}`)));
+   const total=statuses.reduce((n,j)=>n+j.job.total,0);
+   const finished=statuses.reduce((n,j)=>n+j.job.finished,0);
+   const done=statuses.every(j=>['complete','complete_with_errors','interrupted'].includes(j.job.status));
+   const errors=statuses.reduce((n,j)=>n+j.audits.filter(a=>a.status==='error').length,0);
+   const box=$('bulk-rerun-progress');if(!box){clearInterval(S.poll);S.poll=null;return}
+   box.innerHTML=`<p><strong>${finished} of ${total}</strong> syllabus checks processed</p><div class="progress"><span style="width:${total?Math.round(finished/total*100):100}%"></span></div><p class="muted tiny">${jobs.length} processing batch${jobs.length===1?'':'es'}${errors?` · ${errors} error${errors===1?'':'s'}`:''}</p>${done?`<div class="form-footer">${aButton('View updated results','go-audits','','primary')}</div>`:''}`;
+   if(done){clearInterval(S.poll);S.poll=null;}
+  }catch(err){failed=true;clearInterval(S.poll);S.poll=null;notify(err.message,'error');const box=$('bulk-rerun-progress');if(box)box.textContent='Could not retrieve batch progress. Open Audit Results to see the current status.';}
+ }
+ await refresh();if(!failed&&S.poll===null&&$('bulk-rerun-progress')&&!$('bulk-rerun-progress').querySelector('[data-act="go-audits"]'))S.poll=setInterval(refresh,1500);
+}
+
 async function showCatalogImport(id,offset=0,q=''){
+ S.catalogImportView={id,offset,q};$('modal').classList.remove('sa-import-confirm');
  const report=await api(`/api/catalog-imports/${id}`);
  let rows={total:0,items:[],offset,limit:100};
  if(['ready','applied'].includes(report.status))rows=await api(`/api/catalog-imports/${id}/items?offset=${offset}&limit=100&q=${encodeURIComponent(q)}`);
@@ -233,9 +385,10 @@ async function showCatalogImport(id,offset=0,q=''){
   html+=`<div class="grid two"><div class="panel panel-pad"><strong>${counts.new||0}</strong><br><small>New complete records</small></div><div class="panel panel-pad"><strong>${counts.changed||0}</strong><br><small>Existing records with differences</small></div><div class="panel panel-pad"><strong>${counts.unchanged||0}</strong><br><small>Existing matches</small></div><div class="panel panel-pad"><strong>${counts.incomplete||0}</strong><br><small>Incomplete records, not imported</small></div></div>
  <div class="callout">Importing courses creates unverified reference records. The normal official-source verification remains required before a catalog description can receive a confirmed pass.</div>
  <form id="catalog-import-search" class="flex" data-id="${id}">${input('q','Filter by course or title',q,'text','CIS, CSC, Math...')}<button type="submit" class="btn small">Search results</button></form>
- <div class="panel">${table(['Course','Title','Description','Result'],rows.items.map(c=>`<tr><td><strong>${esc(c.code)}</strong></td><td>${esc(c.title)}<br><small>${esc(c.credits||'No credits')} credits</small></td><td class="tiny">${esc(c.description?c.description.slice(0,140)+(c.description.length>140?'…':''):'Not extracted')}</td><td>${pill(c.status)}</td></tr>`))}</div>
+ <div class="sa-import-selection"><label class="sa-select-all"><input type="checkbox" id="catalog-select-page" ${rows.items.filter(c=>c.description&&c.status!=='incomplete').length&&rows.items.filter(c=>c.description&&c.status!=='incomplete').every(c=>selectedCatalogIds(id).has(c.id))?'checked':''}> Select eligible courses on this page</label><strong class="tiny" id="catalog-selected-count">${selectedCatalogIds(id).size} course(s) selected across all pages</strong>${aButton('Clear selection','catalog-import-clear',`data-id="${id}"`,'small')}</div>
+ <div class="panel">${table(['Select','Course','Title','Description','Result'],rows.items.map(c=>`<tr><td class="sa-select-cell"><input type="checkbox" data-catalog-select="${c.id}" aria-label="Select ${attr(c.code)} for import" ${selectedCatalogIds(id).has(c.id)?'checked':''} ${(!c.description||c.status==='incomplete')?'disabled title="Complete description required"':''}></td><td><strong>${esc(c.code)}</strong></td><td>${esc(c.title)}<br><small>${esc(c.credits||'No credits')} credits</small></td><td class="tiny">${esc(c.description?c.description.slice(0,140)+(c.description.length>140?'…':''):'Not extracted')}</td><td>${pill(c.status)}</td></tr>`))}</div>
  <div class="flex justify-between"><span class="tiny muted">${rows.total?rows.offset+1:0}-${Math.min(rows.offset+rows.items.length,rows.total)} of ${rows.total} courses</span><div>${offset>0?aButton('Previous','catalog-import-page',`data-id="${id}" data-offset="${Math.max(0,offset-100)}" data-q="${attr(q)}"`):''}${offset+100<rows.total?aButton('Next','catalog-import-page',`data-id="${id}" data-offset="${offset+100}" data-q="${attr(q)}"`):''}</div></div>
- ${isAdmin()?`<div class="form-footer">${aButton('Import new courses','catalog-import-apply',`data-id="${id}" data-update="false"`,'primary')}${aButton('Import and update existing','catalog-import-apply',`data-id="${id}" data-update="true"`)}</div>`:''}`;
+ ${isAdmin()?`<p class="tiny muted">Only checked courses will be processed. Selection is retained when searching and paging. Incomplete records cannot be selected.</p><div class="form-footer">${aButton('Import new courses','catalog-import-apply',`data-id="${id}" data-update="false"`,'primary')}${aButton('Import and update existing','catalog-import-apply',`data-id="${id}" data-update="true"`)}</div>`:''}`;
  }
  html+='</div>';
  if($('modal').open)$('modalContent').innerHTML=html;else modal(html);
@@ -243,8 +396,9 @@ async function showCatalogImport(id,offset=0,q=''){
  if(!done)S.poll=setInterval(async()=>{if(!$('modal').open){clearInterval(S.poll);S.poll=null;return}try{await showCatalogImport(id,offset,q)}catch(err){notify(err.message,'error');clearInterval(S.poll);S.poll=null}},2100);
 }
 
-function courseForm(existing){let c=existing||{};
- return modalHead(existing?'Edit catalog course':'Add catalog course')+`<form class="stack" id="${existing?'course-update':'course-create'}" ${existing?`data-id="${c.id}"`:''}>${input('code','Course code',c.code||'','text','e.g. CIS-125',true)}${input('title','Official course title',c.title||'')}${textarea('description','Official course description',c.description||'','Use approved exact wording for catalog verification')}
+function courseForm(existing,defaults={}){let c=existing||defaults;
+ const discovered=!existing&&Boolean(defaults.code);
+ return modalHead(existing?'Edit catalog course':'Add catalog course')+(discovered?'<div class="callout" style="margin-bottom:14px">Review and correct the suggested course title and description using the official source before saving. Newly added records remain unverified until their source is checked.</div>':'')+`<form class="stack" id="${existing?'course-update':'course-create'}" ${existing?`data-id="${c.id}"`:(c.institution_id?`data-institution="${Number(c.institution_id)}"`:'')}>${input('code','Course code',c.code||'','text','e.g. CIS-125',true)}${input('title','Official course title',c.title||'','text','Use the official catalog title',discovered)}${textarea('description','Official course description',c.description||'','Use approved exact wording for catalog verification',discovered)}
  <div class="form-row">${input('credits','Credits',c.credits||'')}${input('academic_year','Catalog academic year',c.academic_year||S.institutions.find(i=>i.id===needInstitution())?.academic_year||'')}</div>${textarea('prerequisites','Prerequisites',c.prerequisites||'')}${input('source_url','Direct official course URL',c.source_url||'','url','This is required for live verification')}${formFooter(existing?'Save course':'Add course')}</form>`;
 }
 async function renderSources(){const inst=needInstitution();if(!inst){$('content').innerHTML=noInst();return}const data=await api('/api/source-checks?institution_id='+inst);S.dataset=data;
@@ -331,11 +485,22 @@ document.addEventListener('click',async e=>{
   if(act==='catalog-browser-copy'){const source=document.querySelector('#catalog-browser-upload input[name=seed_url]')?.value||'';const path=isMyOCC(source)?'/assets/ellucian_capture.js':'/assets/catalog_capture.js';const response=await fetch(path,{cache:'no-store'});if(!response.ok)throw new Error('Could not load the updated catalog capture script');const script=await response.text();await navigator.clipboard.writeText(script);notify('Updated capture script copied. Paste it into the official catalog tab Console.');return}
   if(act==='catalog-import-view')return showCatalogImport(id);
   if(act==='catalog-import-page')return showCatalogImport(id,Number(target.dataset.offset)||0,target.dataset.q||'');
+  if(act==='catalog-import-clear'){selectedCatalogIds(id).clear();return showCatalogImport(id,S.catalogImportView?.offset||0,S.catalogImportView?.q||'')}
   if(act==='catalog-import-apply'){
+    const selected=selectedCatalogIds(id);
+    if(!selected.size)throw Error('Check one or more courses in the table before importing.');
     const update=target.dataset.update==='true';
-    if(!confirm(update?'Apply all discovered changes to existing course records? Existing records will be versioned and marked unverified.':'Import all new courses with complete descriptions? Existing courses will remain unchanged.'))return;
-    const result=await api(`/api/catalog-imports/${id}/apply`,{method:'POST',body:{update_existing:update}});
-    notify(`Imported ${result.created} new course(s), updated ${result.updated}, skipped ${result.skipped}.`);closeModal();return loadPage();
+    $('modal').classList.add('sa-import-confirm');
+    $('modalContent').innerHTML=modalHead(update?'Confirm course import and updates':'Confirm course import')+`<div class="stack"><p>Import your <strong>${selected.size} checked course${selected.size===1?'':'s'}</strong>?</p><div class="callout">${update?'New selected courses will be added. Existing selected courses with changed details will be updated and versioned.':'Only selected courses that are not already saved will be added. Selected existing records will be skipped.'} Imported descriptions remain <strong>unverified</strong> until checked against their approved official source.</div><p class="muted tiny">Unchecked courses will not be imported or changed.</p><div class="form-footer">${aButton('Back to selection','catalog-import-cancel',`data-id="${id}"`)}${aButton(update?'Import selected and update existing':'Import selected new courses','catalog-import-confirm',`data-id="${id}" data-update="${update}"`,'primary')}</div></div>`;
+    return;
+  }
+  if(act==='catalog-import-cancel')return showCatalogImport(id,S.catalogImportView?.offset||0,S.catalogImportView?.q||'');
+  if(act==='catalog-import-confirm'){
+    const selected=[...selectedCatalogIds(id)];if(!selected.length)throw Error('Select courses before importing.');
+    const update=target.dataset.update==='true';
+    const result=await api(`/api/catalog-imports/${id}/apply`,{method:'POST',body:{update_existing:update,selected_ids:selected}});
+    S.catalogSelections.delete(id);closeModal();
+    notify(`Processed ${result.selected_count} selected: ${result.created} added, ${result.updated} updated, ${result.skipped} skipped.`,'success');return loadPage();
   }
   if(act==='course-add')return modal(courseForm());if(act==='course-edit')return modal(courseForm(S.dataset.find(r=>r.id===id)));
   if(act==='course-delete'){
@@ -358,6 +523,46 @@ document.addEventListener('click',async e=>{
   }
   if(act==='user-add')return userAdd();if(act==='source-inspect')return sourceInspect(id);
   if(act==='open-audit'||act==='open-syllabus')return goto('syllabus/'+Number(target.dataset.series||id));
+  if(act==='rerun-all-audits'){
+    const eligible=(S.dataset||[]).filter(a=>canManageAudit(a)&&['complete','error','interrupted'].includes(a.status));
+    if(!eligible.length)throw Error('No finished syllabi are available to rerun.');
+    const scope=S.inst?S.institutions.find(i=>i.id===S.inst)?.name||'selected institution':'all institutions';
+    return modal(modalHead('Rerun all syllabus checks?')+`<div class="stack"><p>Rerun all eligible saved syllabi for <strong>${esc(scope)}</strong> using the latest templates, catalog references, and institutional policies?</p><div class="callout">Each syllabus receives a new check in its revision history. Previous findings, review decisions, and approved copies will be preserved. Processing may include more syllabi than are currently displayed in the results table.</div><div class="form-footer">${aButton('Cancel','modal-close')}${aButton('Rerun all checks','confirm-rerun-all','','primary')}</div></div>`);
+  }
+  if(act==='confirm-rerun-all'){
+    const result=await api('/api/audits/rerun-all',{method:'POST',body:{institution_id:S.inst||null}});
+    notify(`${result.total} syllabus check${result.total===1?'':'s'} queued`,'success');return watchBulkRerun(result.jobs);
+  }
+  if(act==='missing-courses-prompt')return showMissingCoursePrompt();
+  if(act==='missing-course-search'){
+    const code=target.dataset.code,institution_id=Number(target.dataset.institution),year=target.dataset.year||'';
+    const entry=S.missingCourses.find(x=>x.code===code&&x.institution_id===institution_id&&x.academic_year===year);
+    if(!entry)throw Error('The missing course list has changed. Refresh Audit Results.');
+    return showMissingPrefixChoices({code,institution_id,year});
+  }
+  if(act==='missing-prefix-scan')return scanMissingPrefix({code:target.dataset.code,institution_id:Number(target.dataset.institution),year:target.dataset.year||''});
+  if(act==='missing-choice-review'){
+    const context=S.missingChoiceContext;
+    if(!context)throw Error('Select a missing course to review first.');
+    const chosen=Number($('missing-course-number-select')?.value);
+    const record=context.choices.find(c=>c.id===chosen);
+    if(!record)throw Error('Select a course number from the subject list.');
+    if(!record.description||record.status==='incomplete')throw Error('The selected course has no complete description and cannot be imported.');
+    if(record.code!==context.code)throw Error(`Selected ${record.code}, but this syllabus requires ${context.code}. Select the matching number or run another ${context.code.split('-')[0]} scan.`);
+    return modal(modalHead('Confirm course: '+record.code)+`<div class="stack"><p>Add the selected course to the local catalog for <strong>${esc(context.year)}</strong>?</p><div class="callout"><strong>${esc(record.code)} · ${esc(record.title)}</strong><p>${esc(record.description.slice(0,1200))}</p>${record.source_url?`<a href="${attr(record.source_url)}" target="_blank" rel="noopener noreferrer">View official course source</a>`:''}</div><p class="tiny muted">Only this selected course number will be imported. It will remain unverified until its official source is checked. Existing syllabus checks will not change until rerun.</p><div class="form-footer">${aButton('Back to list','missing-choice-back')}${aButton('Add selected course','missing-choice-add-confirm','','primary')}</div></div>`);
+  }
+  if(act==='missing-choice-back')return showMissingPrefixChoices(S.missingChoiceContext,true);
+  if(act==='missing-choice-add-confirm'){
+    const context=S.missingChoiceContext;
+    const record=context?.choices.find(c=>c.code===context.code&&c.description&&c.status!=='incomplete');
+    if(!record)throw Error('The selected course is unavailable. Choose it again.');
+    const result=await api(`/api/catalog-imports/${record.import_id}/apply`,{method:'POST',body:{selected_ids:[record.id],update_existing:false}});
+    if(result.created!==1)throw Error('No new course was added. The record may already be saved for this academic year. Refresh the catalog.');
+    const entry=S.missingCourses.find(x=>x.code===context.code&&x.institution_id===context.institution_id&&x.academic_year===context.year);
+    S.missingCourses=S.missingCourses.filter(x=>x!==entry);
+    notify(`${record.code} added to the local catalog. Rerun its syllabus to compare official wording.`,'success');
+    return modal(modalHead('Course added')+`<div class="stack"><p><strong>${esc(record.code)}</strong> is now saved locally as an unverified catalog reference.</p><p>Rerun the affected syllabus checks to use the new reference.</p><div class="form-footer">${aButton('Audit results','go-audits','','primary')}${entry?.audit_ids?.length===1?aButton('Rerun syllabus','rerun-audit',`data-id="${entry.audit_ids[0]}"`):''}</div></div>`);
+  }
   if(act==='rerun-audit'){
     const result=await api(`/api/audits/${id}/rerun`,{method:'POST'});
     notify(`Syllabus check #${result.audit_id} queued; previous results remain in Check history.`);
@@ -422,7 +627,20 @@ document.addEventListener('click',async e=>{
   if(act==='report-docx')return download(`/api/audits/${id}/report.docx`,`audit-${id}.docx`);
   if(act==='batch-zip')return download(`/api/jobs/${id}/export.zip`,`audit-batch-${id}.zip`);
   if(act==='corrected')return download(`/api/audits/${id}/corrected.docx`,`corrected-${id}.docx`);
-  if(act==='open-original'){const a=S.detail.audit; if(a.filetype==='.pdf'){window.open(`/api/audits/${id}/document`,'_blank','noopener')}else await download(`/api/audits/${id}/document`,a.filename);return}
+  if(act==='open-original'){const a=S.detail.audit; if(a.filetype==='.pdf')return openOriginalPdfViewer(id);await download(`/api/audits/${id}/document`,a.filename);return}
+  if(act==='pdf-previous'||act==='pdf-next'||act==='pdf-zoom-out'||act==='pdf-zoom-in'){
+    const p=S.pdfPreview;if(!p)return;
+    if(act==='pdf-previous')p.page=Math.max(1,p.page-1);
+    if(act==='pdf-next')p.page=Math.min(p.pages,p.page+1);
+    if(act==='pdf-zoom-out')p.zoom=Math.max(.6,Math.round((p.zoom-.2)*10)/10);
+    if(act==='pdf-zoom-in')p.zoom=Math.min(1.6,Math.round((p.zoom+.2)*10)/10);
+    showOriginalPdfPage();return;
+  }
+  if(act==='pdf-download'){
+    const p=S.pdfPreview;if(!p)return;
+    const a=S.detail?.audit;
+    return download(`/api/audits/${p.id}/document`,a?.filename||'original.pdf');
+  }
   if(act==='compare-audit'){const r=await api(`/api/audits/${id}/compare`);return modal(modalHead('Compared with previous audit')+`<p class="muted">${r.previous_audit_id?'Compared against audit #'+r.previous_audit_id:'No earlier audit of this course is available.'}</p><div class="stack" style="margin-top:15px">${r.changes.map(c=>`<div class="checkbox-row"><strong>${esc(c.title)}</strong><span class="muted">${esc(c.previous)} → ${esc(c.current)}</span></div>`).join('')||'<p>No classification changes detected.</p>'}</div>`)}
   if(act==='job-view'){let j=await api('/api/jobs/'+id);return modal(modalHead('Batch #'+id)+`<p class="muted">${j.job.finished} of ${j.job.total} completed · ${esc(j.job.status)}</p><div class="line"></div>${table(['File','Status','Results',''],j.audits.map(a=>`<tr><td>${esc(a.filename)}</td><td>${pill(compliance(a))}</td><td>${a.passed} passed / ${a.failed} failed</td><td>${a.status==='complete'?`<a href="#audit/${a.id}">Review</a>`:''}</td></tr>`))}<div class="form-footer">${aButton('Download batch ZIP','batch-zip',`data-id="${id}"`)}${['interrupted','complete_with_errors'].includes(j.job.status)?aButton('Retry interrupted files','job-retry',`data-id="${id}"`):''}</div>`)}
   if(act==='job-retry'){await api(`/api/jobs/${id}/retry`,{method:'POST'});closeModal();notify('Retry queued');return loadPage()}
@@ -462,8 +680,14 @@ document.addEventListener('submit',async e=>{
    modal(modalHead('Audit batch processing')+`${result.skipped_count?`<p class="muted tiny">${result.skipped_count} non-document item(s) in ZIP archives were ignored.${result.skipped_entries?.length?`<details><summary>Show ignored files</summary><ul>${result.skipped_entries.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></details>`:''}</p>`:''}<div id="job-progress" class="stack"><p class="muted">Starting...</p></div>`);
    async function updateProgress(){try{let j=await api('/api/jobs/'+jobID),p=j.job.total?Math.floor(j.job.finished/j.job.total*100):0;
       let box=$('job-progress');if(!box){clearInterval(S.poll);return}
-      box.innerHTML=`<p>${j.job.finished} / ${j.job.total} processed · ${pill(j.job.status)}</p><div class="progress"><span style="width:${p}%"></span></div><div class="stack">${j.audits.map(a=>`<div class="flex justify-between"><span>${esc(a.filename)}</span>${pill(a.status)}</div>`).join('')}</div>${['complete','complete_with_errors'].includes(j.job.status)?`<div class="form-footer">${aButton('View audits','go-audits','','primary')}${aButton('Batch ZIP','batch-zip',`data-id="${jobID}"`)}</div>`:''}`;
-      if(['complete','complete_with_errors'].includes(j.job.status)){clearInterval(S.poll);S.poll=null}
+      const done=['complete','complete_with_errors'].includes(j.job.status);
+      let missing=[];
+      if(done&&isAdmin()){
+        try{missing=await api('/api/audits/missing-courses?institution_id='+j.job.institution_id);S.missingCourses=missing}
+        catch(error){notify('Could not refresh missing course references: '+error.message,'error')}
+      }
+      box.innerHTML=`<p>${j.job.finished} / ${j.job.total} processed · ${pill(j.job.status)}</p><div class="progress"><span style="width:${p}%"></span></div><div class="stack">${j.audits.map(a=>`<div class="flex justify-between"><span>${esc(a.filename)}</span>${pill(a.status)}</div>`).join('')}</div>${missing.length?`<div class="callout">${missing.length} course(s) are not stored locally. Search their subject prefixes and select the matching course numbers before rerunning the checks.</div>`:''}${done?`<div class="form-footer">${missing.length?aButton('Find missing courses','missing-courses-prompt','','primary'):''}${aButton('View audits','go-audits')}${aButton('Batch ZIP','batch-zip',`data-id="${jobID}"`)}</div>`:''}`;
+      if(done){clearInterval(S.poll);S.poll=null}
    }catch(err){notify(err.message,'error')}}
    clearInterval(S.poll);S.poll=setInterval(updateProgress,950);await updateProgress();return;
   }
@@ -524,8 +748,9 @@ document.addEventListener('submit',async e=>{
     closeModal();S.catalogSubject='';S.catalogSearch='';notify(`${result.deleted} course record(s) permanently deleted`);return loadPage();
   }
   if(type==='course-create'||type==='course-update'){
-   let payload={...data};if(type==='course-create')payload.institution_id=needInstitution();
-   await api(type==='course-create'?'/api/courses':'/api/courses/'+id,{method:type==='course-create'?'POST':'PUT',body:payload});closeModal();notify('Course reference saved');return loadPage()}
+   let payload={...data};if(type==='course-create')payload.institution_id=Number(form.dataset.institution)||needInstitution();
+   if(type==='course-create'&&form.dataset.institution&&(!String(payload.title||'').trim()||!String(payload.description||'').trim()))throw Error('Provide the catalog title and description before adding a discovered course.');
+   await api(type==='course-create'?'/api/courses':'/api/courses/'+id,{method:type==='course-create'?'POST':'PUT',body:payload});closeModal();notify('Course reference saved. Rerun affected syllabus checks to compare against the new reference.','success');return loadPage()}
   if(type==='source-approve'){
    await api('/api/sources/'+id+'/approve',{method:'POST',body:{approved_text:data.approved_text}});closeModal();notify('New official reference version approved');return loadPage()}
   if(type==='course-search'){
@@ -543,6 +768,24 @@ document.addEventListener('submit',async e=>{
  finally{if(btn)btn.disabled=false}
 });
 document.addEventListener('change',async e=>{
+ if(e.target?.id==='missing-course-number-select'){renderMissingCoursePreview();return}
+ const t=e.target;
+ if(t?.matches?.('input[data-catalog-select]')){
+   const view=S.catalogImportView;if(!view)return;
+   const id=Number(t.dataset.catalogSelect);if(!Number.isInteger(id)||id<1)return;
+   const selected=selectedCatalogIds(view.id);if(t.checked)selected.add(id);else selected.delete(id);
+   updateCatalogSelectionCounter();return;
+ }
+ if(t?.id==='catalog-select-page'){
+   const view=S.catalogImportView;if(!view)return;
+   const selected=selectedCatalogIds(view.id);
+   for(const box of document.querySelectorAll('input[data-catalog-select]:not(:disabled)')){
+     box.checked=t.checked;
+     if(t.checked)selected.add(Number(box.dataset.catalogSelect));else selected.delete(Number(box.dataset.catalogSelect));
+   }
+   updateCatalogSelectionCounter();return;
+ }
+
  if(e.target?.id==='theme-preference'){window.SyllabusTheme.setPreference(e.target.value);notify('Appearance preference saved');return}
  if(e.target?.id==='f-provider' && e.target.closest('#catalog-import-start')){
    const cfg=S.institutions.find(i=>i.id===needInstitution())||{};

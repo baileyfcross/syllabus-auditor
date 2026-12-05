@@ -361,17 +361,31 @@ def scan_catalog(ident,institution):
         _save_progress(ident,status='failed',error=str(exc)[:1200],finished_at=now())
 
 
-def apply_import(ident, actor, update_existing=False):
-    """Only explicit administrator action alters authoritative course reference records."""
+def apply_import(ident, actor, update_existing=False, selected_ids=None):
+    '''Only explicitly checked staged records may be imported or updated.
+
+    Selection is validated inside the same transaction as the imports. Older
+    client versions cannot silently import an entire catalog without approval.
+    '''
+    if not isinstance(selected_ids, list) or not selected_ids or len(selected_ids) > MAX_COURSES:
+        raise ValueError('Select at least one course (maximum 6,000) to import')
+    if any(type(ident_) is not int or ident_ < 1 for ident_ in selected_ids):
+        raise ValueError('Invalid selected course ID')
+    chosen = set(selected_ids)
+    if len(chosen) != len(selected_ids):
+        raise ValueError('A course was selected more than once')
     with transaction() as db:
         job=db.execute('SELECT * FROM catalog_imports WHERE id=?',(ident,)).fetchone()
         if not job:raise ValueError('Import not found')
         if job['status'] not in ('ready','applied'):raise ValueError('Catalog scan is not ready for approval')
-        rows=db.execute('SELECT * FROM catalog_import_items WHERE import_id=? ORDER BY id',(ident,)).fetchall()
+        all_items=db.execute('SELECT * FROM catalog_import_items WHERE import_id=? ORDER BY id',(ident,)).fetchall()
+        valid_ids={row['id'] for row in all_items}
+        if not chosen.issubset(valid_ids):
+            raise ValueError('Selected course IDs do not belong to this catalog import')
+        rows=[dict(row) for row in all_items if row['id'] in chosen]
         created=updated=unchanged=skipped=0
         for row in rows:
-            row=dict(row)
-            if not row['description']:
+            if row['status']=='incomplete' or not row['description']:
                 skipped+=1;continue
             old=db.execute('SELECT * FROM courses WHERE institution_id=? AND code=? AND academic_year=?',
                 (job['institution_id'],row['code'],job['academic_year'])).fetchone()
@@ -388,10 +402,12 @@ def apply_import(ident, actor, update_existing=False):
                     updated+=1
                 else:unchanged+=1
             else:skipped+=1
+        # Keep unapplied rows in the scan so the user can select them later.
         db.execute('UPDATE catalog_imports SET status=? WHERE id=?',('applied',ident))
         db.execute('INSERT INTO activity(actor_id,verb,target,detail,created_at) VALUES(?,?,?,?,?)',
-            (actor,'catalog.bulk_import',str(ident),f'created={created}; updated={updated}; unchanged={unchanged}; skipped={skipped}',now()))
-    return {'created':created,'updated':updated,'unchanged':unchanged,'skipped':skipped,'unverified':True}
+            (actor,'catalog.bulk_import',str(ident),f'selected={len(chosen)}; created={created}; updated={updated}; unchanged={unchanged}; skipped={skipped}',now()))
+    return {'created':created,'updated':updated,'unchanged':unchanged,'skipped':skipped,
+            'selected_count':len(chosen),'unselected_count':len(all_items)-len(chosen),'unverified':True}
 
 
 def create_browser_capture_import(institution, actor_id, academic_year, seed_url, payload_bytes, filename):

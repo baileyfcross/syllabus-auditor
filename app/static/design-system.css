@@ -216,3 +216,121 @@ html[data-theme="dark"] .field :is(input, select, textarea) { background: var(--
 @media (prefers-reduced-motion: reduce) {
   html .btn, html .sa-button, html .nav-item { transition-duration: 0ms; }
 }
+
+/* Cross-screen table corners: clip both table header and body to the panel.
+   Previously the table background painted square corners over rounded panels. */
+html .panel:has(> .table-scroll) {
+  overflow: hidden;
+}
+html .panel > .table-scroll {
+  width: 100%;
+  border-radius: calc(var(--sa-radius-lg) - 1px);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+html .panel > .table-scroll table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+html .panel > .table-scroll thead th:first-child {
+  border-top-left-radius: calc(var(--sa-radius-lg) - 1px);
+}
+html .panel > .table-scroll thead th:last-child {
+  border-top-right-radius: calc(var(--sa-radius-lg) - 1px);
+}
+html .panel > .table-scroll tbody tr:last-child td:first-child {
+  border-bottom-left-radius: calc(var(--sa-radius-lg) - 1px);
+}
+html .panel > .table-scroll tbody tr:last-child td:last-child {
+  border-bottom-right-radius: calc(var(--sa-radius-lg) - 1px);
+}
+
+/* Shared catalog checkbox and confirmation presentation, follows theme tokens. */
+html .sa-import-selection {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sa-space-3);
+  padding: var(--sa-space-3) 0;
+}
+html .sa-select-all { display: inline-flex; align-items: center; gap: var(--sa-space-2); cursor: pointer; }
+html .sa-select-cell { width: 65px; text-align: center; }
+html .sa-select-cell input,
+html .sa-select-all input {
+  appearance: auto;
+  width: 17px;
+  height: 17px;
+  accent-color: var(--sa-primary);
+  cursor: pointer;
+  vertical-align: middle;
+}
+html .sa-select-cell input:disabled { opacity: .35; cursor: not-allowed; }
+html dialog.sa-import-confirm {
+  width: min(525px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  border-radius: var(--sa-radius-lg);
+  border: 1px solid var(--sa-border);
+  background: var(--sa-bg-surface);
+  color: var(--sa-text);
+  box-shadow: var(--sa-shadow-dialog);
+}
+html dialog.sa-import-confirm .form-footer { flex-wrap: wrap; }
+html .sa-missing-banner { justify-content: space-between; margin-bottom: var(--sa-space-4); flex-wrap: wrap; }
+html .sa-missing-courses { max-height: 50vh; overflow: auto; display: grid; gap: var(--sa-space-2); }
+html .sa-missing-course { display:flex; justify-content:space-between; gap:var(--sa-space-4); align-items:center;
+  padding:var(--sa-space-3); border:1px solid var(--sa-border); border-radius:var(--sa-radius-md); }
+html .sa-missing-course > div:first-child { display:flex; flex-direction:column; gap:var(--sa-space-1); }
+html .sa-discovery-result { padding:var(--sa-space-4); border:1px solid var(--sa-border);
+  border-radius:var(--sa-radius-md); background:var(--sa-bg-subtle); display:grid; gap:var(--sa-space-2); }
+html .sa-modal-loading { min-height: 170px; height:auto; }
+@media(max-width:700px) {
+  html .sa-missing-course { flex-direction:column; align-items:flex-start; }
+  html .sa-import-selection { align-items:flex-start; flex-direction:column; }
+}
+
+/* Authenticated original-PDF viewer: always stays inside the native workspace. */
+html dialog.sa-document-modal {
+  width: min(1180px, calc(100vw - 24px));
+  max-width: min(1180px, calc(100vw - 24px));
+  height: min(94vh, 1080px);
+  max-height: 94vh;
+}
+html .sa-document-modal #modalContent {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  max-height: 100%;
+  padding: 17px;
+  gap: 12px;
+}
+.sa-document-modal .modal-title { margin-bottom: 0; flex: 0 0 auto; }
+.sa-pdf-toolbar {
+  display: flex;
+  gap: var(--sa-space-2);
+  flex-wrap: wrap;
+  align-items: center;
+  flex: 0 0 auto;
+}
+.sa-pdf-toolbar-spacer { flex: 1 1 auto; }
+.sa-pdf-viewport {
+  overflow: auto;
+  flex: 1 1 auto;
+  min-height: 220px;
+  background: var(--sa-bg-canvas);
+  border: 1px solid var(--sa-border);
+  border-radius: var(--sa-radius-md);
+  text-align: center;
+}
+.sa-pdf-viewport img {
+  height: auto;
+  display: block;
+  max-width: none;
+  margin: 12px auto;
+  box-shadow: var(--sa-shadow-panel);
+}
+.sa-pdf-viewport img[hidden], .sa-pdf-loading[hidden] { display: none; }
+.sa-pdf-loading { padding: 24px 12px; color: var(--sa-text-muted); }
+@media (max-width: 620px) {
+  .sa-pdf-toolbar { gap: 6px; }
+  .sa-pdf-toolbar .btn { min-height: 34px; padding: 6px 9px; }
+}

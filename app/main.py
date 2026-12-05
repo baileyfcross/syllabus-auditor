@@ -102,7 +102,7 @@ def run_job(job_id):
         try:
             execute('UPDATE audits SET status="running" WHERE id=?',(audit['id'],))
             extracted=extract(audit['storage_path'])
-            code=infer_course_code(extracted['text'])
+            code=infer_course_code(extracted['text'],audit['filename'])
             course=reference_for_course(job['institution_id'],code,job['academic_year'])
             valid_reqs=[]
             for requirement in reqs:
@@ -579,7 +579,41 @@ async def catalog_scan_apply(ident:int,request:Request,user=Depends(admin)):
     if not job:fail('Catalog scan not found',404)
     body=await request.json()
     if not isinstance(body.get('update_existing',False),bool):fail('Invalid update_existing value')
-    return await asyncio.to_thread(apply_import,ident,user['id'],body.get('update_existing',False))
+    selected=body.get('selected_ids')
+    if (not isinstance(selected,list) or not selected or len(selected)>6000
+            or any(type(x) is not int or x<1 for x in selected) or len(set(selected))!=len(selected)):
+        fail('Select one or more valid course checkboxes before importing')
+    return await asyncio.to_thread(apply_import,ident,user['id'],body.get('update_existing',False),selected)
+
+@app.get('/api/catalog-choices')
+def catalog_course_choices(institution_id:int,prefix:str,academic_year:str,user=Depends(current_user)):
+    '''Show staged choices for *one* subject, before a user selects a number.
+
+    No external network call or database mutation is performed by this route.
+    A new prefix-only scan is initiated separately with explicit consent.
+    '''
+    assert_institution(institution_id)
+    subject=str(prefix or '').strip().upper()
+    year=str(academic_year or '').strip()
+    if not re.fullmatch(r'[A-Z]{2,5}',subject):fail('Enter a course prefix such as CIS',400)
+    if not 1<=len(year)<=30:fail('Choose the syllabus academic year',400)
+    rows=all_rows('''SELECT ci.id,ci.import_id,ci.code,ci.title,ci.description,ci.credits,
+                              ci.prerequisites,ci.source_url,ci.status,
+                              catalog.created_at AS scan_created_at
+        FROM catalog_import_items ci JOIN catalog_imports catalog ON catalog.id=ci.import_id
+        WHERE catalog.institution_id=? AND catalog.academic_year=?
+          AND catalog.status IN ('ready','applied') AND ci.code LIKE ?
+        ORDER BY catalog.id DESC, ci.code LIMIT 2000''',
+        (institution_id,year,subject+'-%'))
+    # Several scans can find the same course. Use the newest staged result.
+    unique={}
+    for row in rows:
+        code=row['code'].upper()
+        if not re.fullmatch(re.escape(subject)+r'-\d{3,4}[A-Z]?',code):continue
+        if code not in unique:unique[code]=row
+    records=sorted(unique.values(),key=lambda item:(int(re.search(r'\d+',item['code']).group()),item['code']))
+    return {'prefix':subject,'academic_year':year,'choices':records[:500],
+            'truncated':len(records)>500}
 
 COURSE_FIELDS=['code','title','description','credits','prerequisites','academic_year','source_url']
 @app.get('/api/courses')
@@ -654,7 +688,21 @@ async def source_discover(request:Request,user=Depends(admin)):
     body=await request.json();inst=assert_institution(body.get('institution_id'))
     code=str(body.get('code','')).strip().upper()
     if not re.fullmatch(r'[A-Z]{2,5}-\d{3,4}[A-Z]?',code):fail('Enter code such as CIS-125')
-    return await asyncio.to_thread(discover_course,inst,code,20)
+    result=await asyncio.to_thread(discover_course,inst,code,20)
+    # Parse a *draft* from an official-source candidate when recognizable.
+    # It is never saved or marked verified without human review.
+    from .catalog_bulk import _extract
+    for candidate in result.get('candidates',[]):
+        candidate['draft']={}
+        try:
+            matched=next((item for item in _extract(candidate.get('text',''),candidate.get('url',''))
+                          if item['code']==code),None)
+            if matched:
+                candidate['draft']={k:matched.get(k,'') for k in
+                                    ('title','description','credits','prerequisites')}
+        except (ValueError,TypeError,KeyError):
+            pass
+    return result
 @app.post('/api/sources/refresh')
 async def source_refresh(request:Request,user=Depends(admin)):
     body=await request.json();inst=assert_institution(body.get('institution_id'))
@@ -756,6 +804,105 @@ def _saved_document_path(audit):
         fail('Saved syllabus path is outside application storage',409)
     return path
 
+
+@app.post('/api/audits/rerun-all')
+async def rerun_all_audits(request:Request,user=Depends(current_user)):
+    '''Create new immutable revisions of all manageable, finished syllabi.
+
+    Jobs are institution-scoped because each audit job uses one institution's
+    catalog and template settings. Prior review decisions remain intact.
+    '''
+    body=await request.json()
+    institution_id=body.get('institution_id')
+    if institution_id is not None:
+        institution_id=nint(institution_id,'institution ID')
+        assert_institution(institution_id)
+    latest=all_rows('''SELECT a.* FROM audits a
+        WHERE (? IS NULL OR a.institution_id=?)
+          AND a.id=(SELECT MAX(b.id) FROM audits b WHERE COALESCE(b.series_id,b.id)=COALESCE(a.series_id,a.id))
+        ORDER BY a.institution_id,a.id''',(institution_id,institution_id))
+    manageable=[a for a in latest if user['role']=='admin' or a['created_by']==user['id']]
+    eligible=[a for a in manageable if a['status'] in ('complete','error','interrupted')]
+    if not eligible:fail('No finished syllabi are eligible to rerun',409)
+    if len(eligible)>500:fail('More than 500 syllabi are eligible. Select an institution to run smaller batches.',400)
+    saved=[]
+    try:
+        for a in eligible:
+            src=_saved_document_path(a)
+            if not src.is_file():fail(f'Saved file for {a["filename"]} is missing; no reruns were created.',409)
+            dest=UPLOAD_DIR/(secrets.token_hex(20)+a['filetype'])
+            shutil.copyfile(src,dest)
+            saved.append((a,dest))
+        groups={}
+        with transaction() as db:
+            for a,dest in saved:
+                row=db.execute('SELECT id,status FROM audits WHERE COALESCE(series_id,id)=? ORDER BY id DESC LIMIT 1',
+                               (a['series_id'] or a['id'],)).fetchone()
+                if not row or row['id']!=a['id'] or row['status'] in ('queued','running'):
+                    fail('A syllabus changed while preparing the batch. Try again.',409)
+            # Each audit job must share an institution, template and academic
+            # year because run_job uses these three properties for validation.
+            prepared=[]
+            for a,dest in saved:
+                template_id=a['template_id']
+                if template_id is None:
+                    default=db.execute('SELECT id FROM templates WHERE institution_id=? AND active=1 AND is_default=1',
+                                       (a['institution_id'],)).fetchone()
+                    template_id=default['id'] if default else None
+                key=(a['institution_id'],template_id,a['academic_year'])
+                prepared.append((a,dest,template_id,key))
+            group_sizes={key:sum(item[3]==key for item in prepared) for _,_,_,key in prepared}
+            for a,dest,template_id,key in prepared:
+                if key not in groups:
+                    cur=db.execute('''INSERT INTO audit_jobs(institution_id,template_id,academic_year,created_by,created_at,total)
+                                      VALUES(?,?,?,?,?,?)''',(a['institution_id'],template_id,a['academic_year'],user['id'],now(),group_sizes[key]))
+                    groups[key]=cur.lastrowid
+                db.execute('''INSERT INTO audits(job_id,rerun_of_id,series_id,institution_id,template_id,filename,
+                             storage_path,filetype,academic_year,created_at,created_by)
+                             VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
+                           (groups[key],a['id'],a['series_id'] or a['id'],a['institution_id'],template_id,
+                            a['filename'],str(dest),a['filetype'],a['academic_year'],now(),user['id']))
+    except Exception:
+        for _,dest in saved:dest.unlink(missing_ok=True)
+        raise
+    result=[]
+    for (iid,template_id,year),job_id in groups.items():
+        result.append({'institution_id':iid,'job_id':job_id,'total':group_sizes[(iid,template_id,year)]})
+        executor.submit(run_job,job_id)
+    log(user['id'],'audits.rerun_all',','.join(str(j['job_id']) for j in result),f'{len(saved)} syllabus revisions queued')
+    return {'ok':True,'jobs':result,'total':len(saved),'skipped':len(manageable)-len(eligible)}
+
+@app.get('/api/audits/missing-courses')
+def missing_audit_courses(institution_id:Optional[int]=None,user=Depends(current_user)):
+    '''Find genuine course identifiers that currently lack a local catalog entry.
+
+    Uses saved audit results and current catalog records. It never fetches or
+    imports external data without an explicit administrator decision.
+    '''
+    if institution_id:assert_institution(institution_id)
+    rows=all_rows('''SELECT a.id,a.institution_id,a.academic_year,a.course_code,a.filename,a.extraction_text,a.created_by
+        FROM audits a WHERE a.id=(SELECT MAX(z.id) FROM audits z
+          WHERE COALESCE(z.series_id,z.id)=COALESCE(a.series_id,a.id))
+        AND a.status='complete' ORDER BY a.id DESC LIMIT 2000''')
+    result={}
+    for a in rows:
+        if institution_id and a['institution_id']!=institution_id:continue
+        if user['role']!='admin' and a['created_by']!=user['id']:continue
+        # Repair historical audit labels like FALL-2026 without modifying the
+        # original, immutable audit record. Rechecked syllabi save the fixed code.
+        code=(a['course_code'] or '').strip().upper()
+        year_like = bool(re.search(r'-20\d\d$',code))
+        if (not re.fullmatch(r'[A-Z]{2,5}-\d{3,4}[A-Z]?',code)
+                or code.split('-')[0] in {'FALL','SPR','SPRING','SUM','SUMMER','WINTER','HTTP','HTTPS','YEAR'}
+                or year_like):
+            code=infer_course_code(a.get('extraction_text') or '',a.get('filename') or '')
+        if not re.fullmatch(r'[A-Z]{2,5}-\d{3,4}[A-Z]?',code):continue
+        if reference_for_course(a['institution_id'],code,a['academic_year']):continue
+        key=(a['institution_id'],code,a['academic_year'])
+        if key not in result:
+            result[key]={'institution_id':a['institution_id'],'code':code,'academic_year':a['academic_year'],'audit_ids':[]}
+        result[key]['audit_ids'].append(a['id'])
+    return list(result.values())
 
 @app.post('/api/audits/{ident}/rerun')
 def rerun_audit(ident:int,user=Depends(current_user)):
@@ -942,6 +1089,53 @@ def audit_detail(ident:int,user=Depends(current_user)):
     a,findings=load(ident)
     if not a:fail('Audit not found',404)
     return {'audit':a,'findings':findings,'review_summary':review_summary(findings)}
+def _original_pdf(ident):
+    """Return a privately stored PDF, never a database-supplied arbitrary path."""
+    a=one('SELECT filename,storage_path,filetype FROM audits WHERE id=?',(ident,))
+    if not a:fail('Audit not found',404)
+    if str(a['filetype']).lower()!='.pdf':fail('Original document is not a PDF',400)
+    path=_saved_document_path(a)
+    if not path.is_file():fail('Original PDF is missing',404)
+    return a,path
+
+
+@app.get('/api/audits/{ident}/original-pdf')
+def original_pdf_info(ident:int,user=Depends(current_user)):
+    """Page metadata for the in-app PDF viewer. No external browser needed."""
+    a,path=_original_pdf(ident)
+    import fitz
+    try:
+        with fitz.open(path) as pdf:
+            if len(pdf)<1:fail('Original PDF has no pages',422)
+            return {'pages':len(pdf),'filename':a['filename']}
+    except (OSError,ValueError) as exc:
+        fail('The original PDF could not be opened',422)
+
+
+@app.get('/api/audits/{ident}/original-pdf/{page}')
+def original_pdf_page(ident:int,page:int,zoom:float=1.5,user=Depends(current_user)):
+    """Render a PDF page to a protected image within the desktop window.
+
+    We deliberately do not use browser popup windows, PDF browser plugins,
+    iframe permissions or third-party document services.
+    """
+    _,path=_original_pdf(ident)
+    if not .8<=zoom<=2.4:fail('PDF zoom must be between 0.8 and 2.4',400)
+    import fitz
+    try:
+        with fitz.open(path) as pdf:
+            if page<1 or page>len(pdf):fail('PDF page out of range',404)
+            item=pdf[page-1]
+            # Bound raster allocations for unusually large/hostile PDF pages.
+            if item.rect.width*zoom>3200 or item.rect.height*zoom>3200 or item.rect.width*item.rect.height*zoom*zoom>9_000_000:
+                fail('PDF page is too large to preview at this zoom level',413)
+            pix=item.get_pixmap(matrix=fitz.Matrix(zoom,zoom),alpha=False)
+            content=pix.tobytes('png')
+    except (OSError,ValueError,RuntimeError) as exc:
+        fail('Could not render the selected PDF page',422)
+    return Response(content,media_type='image/png',headers={'Cache-Control':'private, no-store'})
+
+
 @app.get('/api/audits/{ident}/document')
 def audit_file(ident:int,user=Depends(current_user)):
     a=one('SELECT filename,storage_path,filetype FROM audits WHERE id=?',(ident,))

@@ -84,12 +84,32 @@ def extract(path):
     full='\n'.join(x['text'] for x in blocks)
     return {'blocks':blocks,'text':full,'ocr_pages':ocr_pages,'characters':len(full)}
 
-def infer_course_code(text):
-    candidates=re.findall(r'\b([A-Za-z]{2,5})\s*[-– ]\s*(\d{3,4}[A-Za-z]?)\b',text[:15000])
-    ignore={'ISO','USA','HTTP','WWW'}
-    for a,b in candidates:
-        if a.upper() not in ignore: return f'{a.upper()}-{b.upper()}'
-    return ''
+COURSE_ID_RE = re.compile(r'(?<![A-Za-z0-9])([A-Za-z]{2,5})[\s_\-–—]*?(\d{3,4}[A-Za-z]?)(?![A-Za-z0-9])', re.I)
+NOT_COURSE_PREFIXES = {'FALL','SPR','SPRING','SUM','SUMMER','WINTER','YEAR',
+                       'TERM','CLASS','PAGE','PART','HTTP','HTTPS','WWW','ISO',
+                       'USA','JAN','FEB','MAR','APR','JUN','JUL','AUG','SEP','OCT','NOV','DEC'}
+
+
+def _course_candidates(value):
+    for found in COURSE_ID_RE.finditer(str(value or '')[:15000]):
+        prefix, number=found.group(1).upper(),found.group(2).upper()
+        # Academic years and percentages are not course numbers.
+        if prefix in NOT_COURSE_PREFIXES or number[:4].isdigit() and 1900<=int(number[:4])<=2100:
+            continue
+        yield f'{prefix}-{number}',found.start()
+
+
+def infer_course_code(text, filename=''):
+    """Prefer syllabus heading codes; filenames can repair a wrong semester match.
+
+    A filename such as CIS_130_SYLLABUS.pdf is authoritative as a candidate,
+    but a clearly printed course ID within the document takes precedence.
+    """
+    starts=list(_course_candidates(str(text or '')[:4000]))
+    from_file=list(_course_candidates(Path(filename or '').stem))
+    if starts:
+        return starts[0][0]
+    return from_file[0][0] if from_file else ''
 
 def template_sections(path):
     data=extract(path)

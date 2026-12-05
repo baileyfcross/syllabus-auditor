@@ -32,6 +32,18 @@ function Ensure-File([string]$Path, [string]$Message) {
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw $Message }
 }
 Write-Host 'Syllabus Auditor Windows packager' -ForegroundColor Cyan
+# Root VERSION is the only manually maintained release number. Synchronize
+# package.json + lock, the Inno Setup include, and the EXE's Win32 version resource
+# BEFORE npm ci and PyInstaller. Fail closed rather than shipping stale versions.
+$canonicalVersionFile = Join-Path $project 'VERSION'
+Ensure-File $canonicalVersionFile 'Missing root VERSION file. Apply the unified-version patch first.'
+$nodeForVersion = Get-Command 'node.exe' -ErrorAction SilentlyContinue
+if (-not $nodeForVersion) { throw 'Node.js is needed on the BUILD machine to synchronize VERSION and compile Tailwind.' }
+Run-Native $nodeForVersion.Source @('tools\sync-version.mjs','sync')
+$appVersion = (Get-Content -LiteralPath $canonicalVersionFile -Raw).Trim()
+$winVersionFile = Join-Path $project 'packaging\windows\windows-version-info.txt'
+Ensure-File $winVersionFile 'EXE version metadata missing after version synchronization.'
+Write-Host "Release version: $appVersion" -ForegroundColor Cyan
 # Compile Tailwind before PyInstaller bundles app/static. Node/npm is only a
 # BUILD dependency; users of the installed EXE do not need it.
 function Build-FrontendCss {
@@ -125,6 +137,7 @@ $pyinstallerArgs = @(
     '--name','SyllabusAuditor','--distpath','dist','--workpath','build\pyinstaller',
     '--specpath','build\pyinstaller',
     '--icon',$icon,
+    '--version-file',$winVersionFile,
     '--paths',$project,
     '--collect-all','playwright',
     '--collect-all','webview',
@@ -137,6 +150,15 @@ $pyinstallerArgs = @(
 Run-Native $python $pyinstallerArgs
 $exe = Join-Path $project 'dist\SyllabusAuditor\SyllabusAuditor.exe'
 Ensure-File $exe 'EXE did not appear in dist\SyllabusAuditor.'
+# Inspect the actual executable resource before allowing a release installer.
+$resourceVersion = (Get-Item -LiteralPath $exe).VersionInfo
+$expectedParts = $appVersion.Split('.')
+if ($resourceVersion.FileMajorPart -ne [int]$expectedParts[0] -or
+    $resourceVersion.FileMinorPart -ne [int]$expectedParts[1] -or
+    $resourceVersion.FileBuildPart -ne [int]$expectedParts[2]) {
+  throw "EXE file-version resource does not match VERSION $appVersion. Got: $($resourceVersion.FileVersion)"
+}
+Write-Host "EXE file version verified: $($resourceVersion.FileVersion)" -ForegroundColor Green
 # Fail the release build if the python-docx XML templates were not bundled.
 $docxTemplates = Join-Path $project 'dist\SyllabusAuditor\_internal\docx\templates'
 foreach ($resource in @('default-header.xml','default-footer.xml','default-settings.xml','default-styles.xml')) {

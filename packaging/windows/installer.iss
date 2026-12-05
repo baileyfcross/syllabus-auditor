@@ -1,11 +1,12 @@
 #define AppName "Syllabus Auditor"
-#define AppVersion "1.1.0"
+#include "version.iss"
 #define AppExe "SyllabusAuditor.exe"
 
 [Setup]
 AppId={{F361D794-03B6-4F67-A31A-25B4C388D190}
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher=Syllabus Auditor
 DefaultDirName={localappdata}\Programs\Syllabus Auditor
 DefaultGroupName=Syllabus Auditor

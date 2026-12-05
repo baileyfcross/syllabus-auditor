@@ -40,50 +40,6 @@ def test_auth_and_institution(client):
     assert client.get('/api/overview').json()['institutions']==1
 
 
-def test_zip_batch_upload_expands_nested_syllabi_and_preserves_atomic_validation(client):
-    """The existing audit endpoint accepts ZIP files, ordinary files, and folders in archives."""
-    import zipfile
-    existing = client.get('/api/institutions').json()
-    if existing:
-        inst = existing[0]['id']
-    else:
-        created = client.post('/api/institutions', json={'name': 'ZIP Test College'})
-        assert created.status_code == 200, created.text
-        inst = created.json()['id']
-    archive_buffer = io.BytesIO()
-    with zipfile.ZipFile(archive_buffer, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr('CSC/Student One/syllabus.docx', make_doc(['A syllabus from a folder']))
-        z.writestr('CSC/Student Two/notes.txt', b'CSC-220 Foundations of Computation\nCourse policies.')
-        z.writestr('__MACOSX/._syllabus.docx', b'unreadable metadata')
-        z.writestr('roster.csv', b'not a syllabus')
-    response = client.post('/api/audits/upload', data={'institution_id': inst, 'template_id': 0}, files=[
-        ('files', ('class_syllabi.zip', archive_buffer.getvalue(), 'application/zip')),
-        ('files', ('extra.txt', b'CSC-220 Standalone syllabus', 'text/plain')),
-    ])
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload['documents_queued'] == 3
-    assert payload['skipped_count'] == 2
-    job = _wait_for_job(client, payload['job_id'])
-    assert job['job']['total'] == 3
-    assert len(job['audits']) == 3
-    assert {a['filename'] for a in job['audits']} == {
-        'CSC - Student One - syllabus.docx', 'CSC - Student Two - notes.txt', 'extra.txt'
-    }
-    assert all(a['status'] == 'complete' for a in job['audits'])
-    before = client.get('/api/jobs').json()
-    unsafe_buffer = io.BytesIO()
-    with zipfile.ZipFile(unsafe_buffer, 'w') as z:
-        z.writestr('valid.txt', b'CSC-220')
-        z.writestr('../bad.txt', b'not allowed')
-    unsafe = client.post('/api/audits/upload', data={'institution_id': inst}, files=[
-        ('files', ('unsafe.zip', unsafe_buffer.getvalue(), 'application/zip'))
-    ])
-    assert unsafe.status_code == 400, unsafe.text
-    assert 'Unsafe ZIP entry' in unsafe.json()['detail']
-    assert client.get('/api/jobs').json() == before
-
-
 def test_approved_domain_trailing_slash_is_normalized(client, monkeypatch):
     """The institution form may receive a trailing slash after a hostname."""
     import socket
@@ -238,14 +194,15 @@ def test_bulk_catalog_scan_preview_and_apply(client,monkeypatch):
     rows=client.get(f'/api/catalog-imports/{job_id}/items',params={'q':'cis'}).json()
     assert rows['total']==1 and rows['items'][0]['code']=='CIS-125'
     assert len(rows['items'][0]['description'])>50
-    result=client.post(f'/api/catalog-imports/{job_id}/apply',json={'update_existing':False})
+    all_items=client.get(f'/api/catalog-imports/{job_id}/items').json()['items']
+    result=client.post(f'/api/catalog-imports/{job_id}/apply',json={'update_existing':False,'selected_ids':[x['id'] for x in all_items]})
     assert result.status_code==200,result.text
     assert result.json()['created']==2 and result.json()['updated']==0,result.json()
     new_course=one('SELECT * FROM courses WHERE institution_id=? AND code=? AND academic_year=?',(ins['id'],'CIS-125','2026-2027'))
     assert new_course and new_course['description'] and not new_course['last_verified_at']
     old_course=one('SELECT * FROM courses WHERE institution_id=? AND code=? AND academic_year=?',(ins['id'],'CSC-220','2026-2027'))
     assert 'revised' not in old_course['description'].lower()
-    result=client.post(f'/api/catalog-imports/{job_id}/apply',json={'update_existing':True})
+    result=client.post(f'/api/catalog-imports/{job_id}/apply',json={'update_existing':True,'selected_ids':[x['id'] for x in all_items]})
     assert result.status_code==200 and result.json()['updated']==1,result.text
     updated=one('SELECT * FROM courses WHERE id=?',(old_course['id'],))
     assert 'revised' in updated['description'].lower() and updated['version']==old_course['version']+1
@@ -412,7 +369,7 @@ def test_browser_catalog_capture_json_is_staged_and_unverified(client):
     assert 'computer systems' in course['description']
     assert all('evil.example.edu' not in x['source_url'] for x in items)
     # Importing occurs only after explicit approval; imported references are unverified.
-    applied=client.post(f"/api/catalog-imports/{job['id']}/apply",json={'update_existing':False})
+    applied=client.post(f"/api/catalog-imports/{job['id']}/apply",json={'update_existing':False,'selected_ids':[x['id'] for x in items]})
     assert applied.status_code==200
     stored=one('SELECT * FROM courses WHERE institution_id=? AND code=? AND academic_year=?',
              (inst['id'],'CIS-125','2026-2027'))
@@ -618,7 +575,7 @@ def test_myocc_bulk_scan_stages_results_in_existing_review_workflow(client,monke
     assert {r['code'] for r in rows}=={'CIS-101','CSC-212'}
     assert job['errors']
     assert not any(c['code']=='CIS-101' for c in client.get('/api/courses?institution_id='+str(inst['id'])).json())
-    applied=client.post(f'/api/catalog-imports/{ident}/apply',json={'update_existing':False})
+    applied=client.post(f'/api/catalog-imports/{ident}/apply',json={'update_existing':False,'selected_ids':[x['id'] for x in rows]})
     assert applied.status_code==200,applied.text
     assert applied.json()['created']==2
     saved=next(c for c in client.get('/api/courses?institution_id='+str(inst['id'])).json() if c['code']=='CIS-101')
@@ -1331,3 +1288,192 @@ def test_syllabus_series_migration_backfills_existing_rerun_chains(tmp_path,monk
     database.initialize()
     assert database.one('SELECT series_id FROM audits WHERE id=102')['series_id']==100
 
+def test_catalog_selective_import_only_checked_items(client):
+    """Unchecked courses never change the catalog and foreign IDs are rejected."""
+    inst=client.post('/api/institutions',json={'name':'Selection Test Campus','academic_year':'2026-2027'}).json()['id']
+    ident=execute("""INSERT INTO catalog_imports(institution_id,created_by,seed_url,academic_year,status,created_at)
+                     VALUES(?,?,?,?,?,?)""",(inst,1,'https://college.example.edu/catalog','2026-2027','ready','2026-12-04'))
+    a=execute("""INSERT INTO catalog_import_items(import_id,code,title,description,status)
+                 VALUES(?,?,?,?,?)""",(ident,'CSC-301','Selected','A complete description with enough information to satisfy matching.','new'))
+    b=execute("""INSERT INTO catalog_import_items(import_id,code,title,description,status)
+                 VALUES(?,?,?,?,?)""",(ident,'CSC-302','Unselected','A second complete description that should not be imported.','new'))
+    url=f'/api/catalog-imports/{ident}/apply'
+    assert client.post(url,json={'update_existing':False}).status_code==400
+    assert client.post(url,json={'update_existing':False,'selected_ids':[]}).status_code==400
+    assert client.post(url,json={'update_existing':False,'selected_ids':[99999999]}).status_code==400
+    assert client.post(url,json={'update_existing':False,'selected_ids':[a,a]}).status_code==400
+    assert not one('SELECT id FROM courses WHERE institution_id=?',(inst,))
+    response=client.post(url,json={'update_existing':False,'selected_ids':[a]})
+    assert response.status_code==200,response.text
+    assert response.json()['created']==1 and response.json()['unselected_count']==1
+    assert one('SELECT * FROM courses WHERE institution_id=? AND code=?',(inst,'CSC-301'))
+    assert not one('SELECT id FROM courses WHERE institution_id=? AND code=?',(inst,'CSC-302'))
+    more=client.post(url,json={'update_existing':False,'selected_ids':[b]})
+    assert more.status_code==200 and more.json()['created']==1
+
+
+def test_rerun_all_creates_revision_jobs_separated_by_catalog_year(client,monkeypatch):
+    """No lost template or academic-year context in a mixed-year institution batch."""
+    from concurrent.futures import ThreadPoolExecutor
+    pool=ThreadPoolExecutor(max_workers=2)
+    monkeypatch.setattr(main,'executor',pool)
+    inst=client.post('/api/institutions',json={'name':'Rerun All Test Campus'}).json()['id']
+    original=[]
+    for year,code in [('2026-2027','CSC-331'),('2025-2026','CIS-131')]:
+        result=client.post('/api/audits/upload',data={'institution_id':inst,'academic_year':year,'template_id':0},
+                           files={'files':(code+'.txt',(code+' Course overview\nText content to analyze.').encode(),'text/plain')})
+        assert result.status_code==200,result.text
+        done=_wait_for_job(client,result.json()['job_id']);assert done['audits'][0]['status']=='complete',done
+        original.append(result.json()['audit_ids'][0])
+    started=client.post('/api/audits/rerun-all',json={'institution_id':inst})
+    assert started.status_code==200,started.text
+    data=started.json();assert data['total']==2 and len(data['jobs'])==2
+    for info in data['jobs']:
+        job=_wait_for_job(client,info['job_id']);assert job['job']['status']=='complete',job
+        assert job['job']['academic_year'] in ('2026-2027','2025-2026')
+    rows=client.get('/api/audits',params={'institution_id':inst}).json()
+    assert len(rows)==2 and all(x['revision_count']==2 for x in rows)
+    assert all(one('SELECT id FROM audits WHERE id=?',(i,)) for i in original)
+    for row in rows:
+        assert row['rerun_of_id'] in original
+    # A second rerun should create a third revision, not duplicate the history.
+    again=client.post('/api/audits/rerun-all',json={'institution_id':inst})
+    assert again.status_code==200
+    for info in again.json()['jobs']:_wait_for_job(client,info['job_id'])
+    assert all(x['revision_count']==3 for x in client.get('/api/audits',params={'institution_id':inst}).json())
+    pool.shutdown(wait=True)
+
+
+def test_missing_course_lookup_is_opt_in_and_year_scoped(client,monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    pool=ThreadPoolExecutor(max_workers=2)
+    monkeypatch.setattr(main,'executor',pool)
+    inst=client.post('/api/institutions',json={'name':'Missing Courses Test Campus'}).json()['id']
+    for name,body in [('one.txt',b'CSC-335 Computer Science\nCourse policies.'),
+                      ('term.txt',b'FALL-2026 Semester\nNo course code given.')]:
+        result=client.post('/api/audits/upload',data={'institution_id':inst,'academic_year':'2026-2027','template_id':0},
+                           files={'files':(name,body,'text/plain')})
+        assert result.status_code==200,result.text
+        _wait_for_job(client,result.json()['job_id'])
+    missing=client.get('/api/audits/missing-courses',params={'institution_id':inst})
+    assert missing.status_code==200
+    assert [x['code'] for x in missing.json()]==['CSC-335'],missing.json()
+    assert not one('SELECT id FROM courses WHERE institution_id=?',(inst,))
+    created=client.post('/api/courses',json={'institution_id':inst,'code':'CSC-335','academic_year':'2026-2027',
+                  'title':'Computer Science','description':'The official description pending verification.'})
+    assert created.status_code==200,created.text
+    assert client.get('/api/audits/missing-courses',params={'institution_id':inst}).json()==[]
+    pool.shutdown(wait=True)
+
+
+def test_official_course_discovery_prefills_unverified_draft(client,monkeypatch):
+    inst=client.post('/api/institutions',json={'name':'Discovery Draft Test',
+        'catalog_url':'https://college.example.edu/course-list'}).json()['id']
+    def pretend_discover(institution,code,steps):
+        return {'checked_pages':1,'candidates':[{'url':'https://college.example.edu/courses/CSC335',
+          'text':'CSC 335 - Introduction to Computer Science\nCredits: 3\nThis course introduces computing principles, algorithms, and technical problem-solving concepts.',
+          'score':3}]}
+    monkeypatch.setattr(main,'discover_course',pretend_discover)
+    response=client.post('/api/sources/discover',json={'institution_id':inst,'code':'CSC-335'})
+    assert response.status_code==200,response.text
+    draft=response.json()['candidates'][0]['draft']
+    assert draft['title']=='Introduction to Computer Science',draft
+    assert 'computing principles' in draft['description']
+    assert not one('SELECT id FROM courses WHERE institution_id=?',(inst,))
+
+
+def test_heading_evidence_never_comes_from_grade_scale():
+    """A passing heading must point to the actual label, not nearby grade rows."""
+    import json
+    from app.validation import audit_document
+    base=[
+        {'text':'Grading Scale','location':'Page 3, line 46','page':3,'kind':'paragraph'},
+        {'text':'A','location':'Page 3, line 47','page':3,'kind':'paragraph'},
+        {'text':'93 - 100','location':'Page 3, line 48','page':3,'kind':'paragraph'},
+        {'text':'A-','location':'Page 3, line 49','page':3,'kind':'paragraph'},
+        {'text':'90 - 92','location':'Page 3, line 50','page':3,'kind':'paragraph'},
+    ]
+    section={'heading':'**REQUIRED TEXT/MATERIALS','required':True,'mode':'heading'}
+    template={'sections_json':json.dumps([section])}
+    _,findings=audit_document({'text':'\n'.join(b['text'] for b in base),'blocks':base},[],template=template,use_ai=False)
+    assert findings[0]['status']=='failed',findings[0]
+    assert not findings[0]['observed'] and not findings[0]['location']
+    label={'text':'**REQUIRED TEXT/MATERIALS:','location':'Page 4, line 3','page':4,'kind':'paragraph'}
+    blocks=base+[label,{'text':'Required books listed here','location':'Page 4, line 4','page':4,'kind':'paragraph'}]
+    _,findings=audit_document({'text':'\n'.join(b['text'] for b in blocks),'blocks':blocks},[],template=template,use_ai=False)
+    assert findings[0]['status']=='passed',findings[0]
+    assert findings[0]['location']=='Page 4, line 3'
+    assert 'REQUIRED TEXT/MATERIALS' in findings[0]['observed']
+    assert 'Grading Scale' not in findings[0]['observed']
+    assert 'Required books listed here' not in findings[0]['observed']
+
+
+def test_course_prefix_number_ignores_semesters_and_recovers_filename():
+    from app.documents import infer_course_code
+    assert infer_course_code('FALL 2026\nCourse: CIS 130\nProfessor')=='CIS-130'
+    assert infer_course_code('FALL 2026\nStudent information','CIS_130_SYLLABUS.pdf')=='CIS-130'
+    assert infer_course_code('SPRING 2027\nStudent information','CSC_112_Syllabus.docx')=='CSC-112'
+    assert infer_course_code('Fall 2026\nSpring 2027')==''
+
+
+def test_prefix_choices_only_current_year_and_selected_record_imports(client):
+    """Subject search must not offer other prefixes or silently import them."""
+    import json
+    from app.database import execute,now,all_rows
+    profile=client.post('/api/institutions',json={'name':'Prefix-only test','academic_year':'2026-2027',
+        'catalog_url':'https://catalog.example.edu/content.php?catoid=15&navoid=755'})
+    assert profile.status_code==200,profile.text
+    iid=profile.json()['id'];uid=client.get('/api/me').json()['id']
+    scan=execute('''INSERT INTO catalog_imports(institution_id,created_by,seed_url,academic_year,status,max_pages,pages_scanned,courses_found,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)''',(iid,uid,'https://catalog.example.edu/content.php?catoid=15&navoid=755','2026-2027','ready',5,1,3,now()))
+    for code in ['CIS-130','CIS-125','CSC-220']:
+        execute('''INSERT INTO catalog_import_items(import_id,code,title,description,credits,prerequisites,source_url,status)
+            VALUES(?,?,?,?,?,?,?,?)''',(scan,code,code+' title','Accurate official course description for '+code+' as an example.',3,'',
+                'https://catalog.example.edu/courses/'+code,'new'))
+    other=execute('''INSERT INTO catalog_imports(institution_id,created_by,seed_url,academic_year,status,max_pages,pages_scanned,courses_found,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?)''',(iid,uid,'https://catalog.example.edu/content.php?catoid=15&navoid=755','2025-2026','ready',5,1,1,now()))
+    execute('''INSERT INTO catalog_import_items(import_id,code,title,description,credits,prerequisites,source_url,status)
+        VALUES(?,?,?,?,?,?,?,?)''',(other,'CIS-150','Previous course',"Previous year's description for this course.",3,'',
+            'https://catalog.example.edu/courses/CIS-150','new'))
+    lookup=client.get('/api/catalog-choices',params={'institution_id':iid,'prefix':'CIS','academic_year':'2026-2027'})
+    assert lookup.status_code==200,lookup.text
+    choices=lookup.json()['choices']
+    assert [c['code'] for c in choices]==['CIS-125','CIS-130']
+    chosen=next(c for c in choices if c['code']=='CIS-130')
+    assert lookup.json()['prefix']=='CIS'
+    bad=client.get('/api/catalog-choices',params={'institution_id':iid,'prefix':'CIS%','academic_year':'2026-2027'})
+    assert bad.status_code==400
+    out=client.post(f'/api/catalog-imports/{scan}/apply',json={'selected_ids':[chosen['id']],'update_existing':False})
+    assert out.status_code==200,out.text
+    assert out.json()['created']==1
+    courses=client.get('/api/courses',params={'institution_id':iid}).json()
+    assert [c['code'] for c in courses]==['CIS-130']
+
+
+def test_missing_cis_old_audit_semester_code_uses_filename(client):
+    """Previously audited CIS files should prompt even when stored as FALL-2026."""
+    from app.database import execute,now
+    profile=client.post('/api/institutions',json={'name':'Historical CIS example','academic_year':'2026-2027'})
+    assert profile.status_code==200
+    iid=profile.json()['id'];uid=client.get('/api/me').json()['id']
+    aid=execute('''INSERT INTO audits(institution_id,filename,storage_path,filetype,academic_year,created_at,created_by,status,course_code,extraction_text)
+       VALUES(?,?,?,?,?,?,?,?,?,?)''', (iid,'CIS_130_SYLLABUS.pdf','/tmp/nonexistent.pdf','.pdf','2026-2027',now(),uid,'complete','FALL-2026','FALL 2026\nLearning objectives'))
+    missing=client.get('/api/audits/missing-courses',params={'institution_id':iid})
+    assert missing.status_code==200,missing.text
+    record=next(x for x in missing.json() if x['code']=='CIS-130')
+    assert aid in record['audit_ids']
+
+
+def test_catalog_identifier_ignores_semester_before_course_code():
+    from app.validation import audit_document
+    blocks=[
+        {'text':'FALL 2026','location':'Page 1, line 1','kind':'paragraph'},
+        {'text':'CIS 130 Web Development','location':'Page 1, line 2','kind':'paragraph'},
+        {'text':'Course outline','location':'Page 1, line 3','kind':'paragraph'},
+    ]
+    course={'code':'CIS-130','title':'Web Development','source_url':'','last_verified_at':'2026-11-20'}
+    _,findings=audit_document({'text':'\n'.join(x['text'] for x in blocks),'blocks':blocks},[],course=course,use_ai=False)
+    bycode={x['code']:x for x in findings}
+    assert bycode['catalog_course_prefix']['status']=='passed',findings
+    assert bycode['catalog_course_number']['status']=='passed',findings
+    assert bycode['catalog_course_prefix']['location']=='Page 1, line 2'

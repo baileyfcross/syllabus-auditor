@@ -5,7 +5,9 @@ set -Eeuo pipefail
 
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT="$(cd -- "$HERE/../.." && pwd)"
-APP_VERSION="1.0.0"
+[[ -f "$PROJECT/VERSION" ]] || { echo 'Missing root VERSION file' >&2; exit 1; }
+CANONICAL_VERSION="$(tr -d '\r\n' < "$PROJECT/VERSION")"
+APP_VERSION="$CANONICAL_VERSION"
 PYTHON_BIN="python3"
 SKIP_AI=0
 SKIP_OCR=0
@@ -21,7 +23,7 @@ Usage: ./packaging/macos/build-macos.sh [options]
 Options:
   --python PATH_OR_COMMAND   Python interpreter used to create the build venv
                              (3.12 recommended, e.g. python3.12)
-  --version VERSION          Output version, default 1.0.0
+  --version VERSION          Optional version assertion; must match root VERSION
   --skip-ai                  Omit Qwen3 and llama-cpp runtime (reduced-feature build)
   --skip-ocr                 Omit embedded Tesseract (reduced-feature build)
   --bundle-chromium          Bundle Playwright Chromium for catalog scans (larger)
@@ -58,7 +60,8 @@ while (($#)); do
   esac
 done
 
-[[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.]+)?$ ]] || die "Invalid version: $APP_VERSION"
+[[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid version: $APP_VERSION"
+[[ "$APP_VERSION" == "$CANONICAL_VERSION" ]] || die "The requested --version $APP_VERSION differs from root VERSION $CANONICAL_VERSION. Edit VERSION instead."
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   ARCH="$(uname -m)"
@@ -97,6 +100,8 @@ build_frontend_css() {
   fi
   [[ -f "$css_source" && -f "$manifest" ]] || die 'Tailwind setup is incomplete: apply the design-system patch (package.json + styles/tailwind.css) first.'
   command -v npm >/dev/null 2>&1 || die 'Node.js/npm is required on the BUILD Mac. Install Node.js LTS; app users do not need it.'
+  command -v node >/dev/null 2>&1 || die 'Node.js is required to synchronize release version files.'
+  node "$PROJECT/tools/sync-version.mjs" sync
   echo 'Installing Tailwind build dependencies...'
   if [[ -f "$PROJECT/package-lock.json" ]]; then
     npm ci --no-audit --no-fund
