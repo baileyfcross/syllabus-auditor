@@ -1,6 +1,6 @@
 {
   "name": "syllabus-auditor-ui",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "license": "MIT",
   "description": "Build-time Tailwind CSS for the Syllabus Auditor shared desktop and web UI",
@@ -11,7 +11,8 @@
     "prebuild:css": "node tools/sync-version.mjs sync",
     "build": "npm run build:css",
     "build:css": "tailwindcss -i ./styles/tailwind.css -o ./app/static/tailwind.generated.css --minify",
-    "watch:css": "tailwindcss -i ./styles/tailwind.css -o ./app/static/tailwind.generated.css --watch"
+    "watch:css": "tailwindcss -i ./styles/tailwind.css -o ./app/static/tailwind.generated.css --watch",
+    "dev": "node tools/dev.mjs"
   },
   "devDependencies": {
     "tailwindcss": "4.3.5",

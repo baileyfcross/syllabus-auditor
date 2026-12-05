@@ -94,6 +94,92 @@ def _heading_like(value, kind):
     )
 
 
+def _instructor_label(value):
+    """Normalize a template field label without treating [ ] as literal text."""
+    text = re.sub(r'^[\s*#•\-_]+', '', str(value or '').strip())
+    text = re.sub(r'\s*:\s*(?:\[\s*\]|\(\s*\)|_{2,})\s*$', '', text)
+    return letters(_heading_line(text))
+
+
+def _instructor_value_filled(value):
+    """Require a plausible printed instructor name rather than an empty slot."""
+    text = str(value or '').strip()
+    normalized = letters(text)
+    if not normalized or len(text) > 180 or ':' in text:
+        return False
+    if normalized in {
+        'tba', 'tbd', 'na', 'n a', 'none', 'unknown', 'staff',
+        'to be determined', 'to be announced', 'not assigned',
+        'instructor', 'instructor name', 'course instructor',
+        'office hours', 'contact info', 'contact information',
+    }:
+        return False
+    if normalized.startswith(('see ', 'refer ', 'contact ', 'email ', 'office ',
+                              'phone ', 'hours ', 'pending ', 'assigned ')):
+        return False
+    if '@' in text and re.fullmatch(r'\S+@\S+', text):
+        return False
+    # Accept "Prof. Chris Cunningham", "Dr. Jane Doe", "Harrison Russell",
+    # and similar printed names, but not a blank/punctuation-only value.
+    return len(re.findall(r"[A-Za-z][A-Za-z'.-]*", text)) >= 2
+
+
+def _locate_instructor_field(blocks, alternative_headings=None):
+    """Locate an instructor label/value field using exact, curated labels.
+
+    Handles both a filled-in same-line label and a value on the next line.
+    Evidence always anchors at the actual printed label, not an incidental
+    mention of the word 'instructor' elsewhere in the document.
+    """
+    labels = {
+        'instructor', 'course instructor', 'instructor name',
+        'name of instructor', 'instructor of record', 'course professor',
+    }
+    aliases = {_instructor_label(value) for value in (alternative_headings or [])
+               if isinstance(value, str) and value.strip()}
+    labels.update(aliases)
+
+    for i, block in enumerate(blocks):
+        original = str(block.get('text') or '').strip()
+        if not original:
+            continue
+        lines = [line.strip() for line in original.splitlines() if line.strip()]
+        for offset, line in enumerate(lines):
+            field = re.fullmatch(
+                r'\s*[\*#•\-\s]*(?P<label>[^:\n]{2,80}?)\s*:\s*(?P<value>[^\n]*)\s*',
+                line,
+            )
+            if not field:
+                continue
+            normalized_label = letters(field.group('label'))
+            if normalized_label not in labels:
+                continue
+            value = field.group('value').strip()
+            observed = line
+            if not _instructor_value_filled(value):
+                continuation = ''
+                if offset + 1 < len(lines):
+                    continuation = lines[offset + 1]
+                elif i + 1 < len(blocks):
+                    following = blocks[i + 1]
+                    same_page = (block.get('page') is None or following.get('page') is None
+                                 or block.get('page') == following.get('page'))
+                    if same_page and following.get('kind', 'paragraph') in ('paragraph', 'heading'):
+                        continuation = str(following.get('text') or '').strip()
+                if not _instructor_value_filled(continuation):
+                    continue
+                observed = line + '\n' + continuation
+            score = 1.0 if normalized_label == 'instructor' else .99
+            return {
+                'text': observed,
+                'location': block.get('location', ''),
+                'score': score,
+                'index': i,
+                'alias_match': normalized_label in aliases,
+            }
+    return None
+
+
 def _locate_heading(blocks, heading, alternative_headings=None):
     """Find the actual printed heading, not a fuzzy paragraph or nearby text.
 
@@ -101,6 +187,10 @@ def _locate_heading(blocks, heading, alternative_headings=None):
     on the same page. Evidence is only the heading itself and its true location.
     No AI choice can promote a different passage into a passed heading.
     """
+    if _instructor_label(heading) in {
+            'instructor', 'course instructor', 'instructor name',
+            'name of instructor', 'instructor of record'}:
+        return _locate_instructor_field(blocks, alternative_headings)
     names=[(heading, False)]+[(v, True) for v in (alternative_headings or []) if isinstance(v,str) and v.strip()]
     wanted=[(letters(_heading_line(name).replace('&',' and ')),alias) for name,alias in names if letters(_heading_line(name).replace('&',' and '))]
     best=None

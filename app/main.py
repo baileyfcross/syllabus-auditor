@@ -18,10 +18,11 @@ from .catalog_bulk import scan_catalog,apply_import,create_browser_capture_impor
 from .reports import load,pdf_report,docx_report,csv_report,batch_zip
 from .approval import build_approved_syllabus, review_summary
 from .ai import ai
+from .version import APP_VERSION
 from . import desktop_auth
 from .template_upload_errors import record_template_upload_error
 
-app=FastAPI(title='Syllabus Auditor',version='1.0.0',docs_url=None,redoc_url=None)
+app=FastAPI(title='Syllabus Auditor',version=APP_VERSION,docs_url=None,redoc_url=None)
 app.mount('/assets',StaticFiles(directory=ROOT/'app'/'static'),name='assets')
 executor=ThreadPoolExecutor(max_workers=2,thread_name_prefix='audit')
 STOP=threading.Event()
@@ -208,12 +209,12 @@ async def security_headers(request:Request,call_next):
 @app.get('/',response_class=HTMLResponse)
 def index():return (ROOT/'app'/'static'/'index.html').read_text(encoding='utf-8')
 @app.get('/health')
-def health():return {'ok':True,'product':'Syllabus Auditor','version':'1.0.0'}
+def health():return {'ok':True,'product':'Syllabus Auditor','version':APP_VERSION}
 @app.get('/api/bootstrap')
 def bootstrap():
     return {'needs_setup':not desktop_auth.ENABLED and not bool(one('SELECT id FROM users WHERE username!=? LIMIT 1',
                                                           (desktop_auth.DESKTOP_USER,))),
-            'version':'1.0.0', 'desktop_mode':desktop_auth.ENABLED,
+            'version':APP_VERSION, 'desktop_mode':desktop_auth.ENABLED,
             'desktop_password_required':desktop_auth.password_required() if desktop_auth.ENABLED else False}
 
 @app.post('/api/desktop/unlock')
@@ -1107,7 +1108,11 @@ def original_pdf_info(ident:int,user=Depends(current_user)):
     try:
         with fitz.open(path) as pdf:
             if len(pdf)<1:fail('Original PDF has no pages',422)
-            return {'pages':len(pdf),'filename':a['filename']}
+            # PDF point dimensions let the native viewer request an image at
+            # the displayed width times device pixel density, avoiding blur.
+            sizes=[{'width':round(page.rect.width,2),'height':round(page.rect.height,2)}
+                   for page in pdf]
+            return {'pages':len(pdf),'filename':a['filename'],'page_sizes':sizes}
     except (OSError,ValueError) as exc:
         fail('The original PDF could not be opened',422)
 
@@ -1120,14 +1125,14 @@ def original_pdf_page(ident:int,page:int,zoom:float=1.5,user=Depends(current_use
     iframe permissions or third-party document services.
     """
     _,path=_original_pdf(ident)
-    if not .8<=zoom<=2.4:fail('PDF zoom must be between 0.8 and 2.4',400)
+    if not .6<=zoom<=4.0:fail('PDF render scale must be between 0.6 and 4.0',400)
     import fitz
     try:
         with fitz.open(path) as pdf:
             if page<1 or page>len(pdf):fail('PDF page out of range',404)
             item=pdf[page-1]
             # Bound raster allocations for unusually large/hostile PDF pages.
-            if item.rect.width*zoom>3200 or item.rect.height*zoom>3200 or item.rect.width*item.rect.height*zoom*zoom>9_000_000:
+            if item.rect.width*zoom>4800 or item.rect.height*zoom>4800 or item.rect.width*item.rect.height*zoom*zoom>12_000_000:
                 fail('PDF page is too large to preview at this zoom level',413)
             pix=item.get_pixmap(matrix=fitz.Matrix(zoom,zoom),alpha=False)
             content=pix.tobytes('png')

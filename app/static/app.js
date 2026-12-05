@@ -34,7 +34,7 @@ function modalHead(title){return `<div class="modal-title sa-toolbar tw:flex tw:
 async function openOriginalPdfViewer(id){
  const info=await api(`/api/audits/${id}/original-pdf`);
  if(!info.pages)throw Error('The original PDF has no readable pages.');
- S.pdfPreview={id,page:1,pages:info.pages,zoom:1};
+ S.pdfPreview={id,page:1,pages:info.pages,pageSizes:info.page_sizes||[],zoom:1,requestId:0};
  $('modal').classList.add('sa-document-modal');
  modal(modalHead('Original PDF')+
  `<div class="sa-pdf-toolbar" role="toolbar" aria-label="PDF page navigation">
@@ -56,12 +56,28 @@ function showOriginalPdfPage(){
  if(next)next.disabled=p.page>=p.pages;
  $('sa-pdf-count').textContent=`Page ${p.page} of ${p.pages}`;
  $('sa-pdf-zoom').textContent=`${Math.round(p.zoom*100)}%`;
- const img=$('sa-pdf-page'), loading=$('sa-pdf-loading');
- img.hidden=true;loading.hidden=false;loading.textContent='Loading original PDF page…';
- const requested=`/api/audits/${p.id}/original-pdf/${p.page}?zoom=${(1.35*p.zoom).toFixed(2)}`;
- img.onload=()=>{if(!S.pdfPreview||S.pdfPreview.id!==p.id)return;
-   img.hidden=false;loading.hidden=true;img.style.width=`${Math.round(100*p.zoom)}%`;};
- img.onerror=()=>{if(!S.pdfPreview||S.pdfPreview.id!==p.id)return;
+ const img=$('sa-pdf-page'),loading=$('sa-pdf-loading'),viewport=$('sa-pdf-viewport');
+ const pageSize=p.pageSizes[p.page-1]||{width:612,height:792};
+ const pdfWidth=Math.max(1,Number(pageSize.width)||612);
+ const pdfHeight=Math.max(1,Number(pageSize.height)||792);
+ // Display size and raster resolution are separate. A fixed low-resolution
+ // bitmap enlarged with CSS is blurry, especially when users change zoom.
+ // Rasterize at >=2 device pixels per displayed CSS pixel, within the
+ // backend's bounded page allocation. This also remains crisp when zooming out.
+ const availableWidth=Math.max(260,viewport.clientWidth-32);
+ const baseWidth=Math.min(pdfWidth*1.35,availableWidth);
+ const displayWidth=Math.round(baseWidth*p.zoom);
+ const density=Math.max(2,Math.min(3,window.devicePixelRatio||1));
+ const safeScale=Math.min(4.0,4800/pdfWidth,4800/pdfHeight,
+   Math.sqrt(12000000/(pdfWidth*pdfHeight)));
+ const renderScale=Math.max(.6,Math.min(safeScale,displayWidth*density/pdfWidth));
+ const requestId=++p.requestId;
+ img.hidden=true;loading.hidden=false;loading.textContent='Rendering original PDF page…';
+ img.style.width=`${displayWidth}px`;
+ const requested=`/api/audits/${p.id}/original-pdf/${p.page}?zoom=${renderScale.toFixed(3)}`;
+ img.onload=()=>{if(!S.pdfPreview||S.pdfPreview!==p||p.requestId!==requestId)return;
+   img.hidden=false;loading.hidden=true;};
+ img.onerror=()=>{if(!S.pdfPreview||S.pdfPreview!==p||p.requestId!==requestId)return;
    loading.hidden=false;loading.textContent='Unable to render this PDF page. Try a lower zoom level or download the original.';};
  img.alt=`Original PDF page ${p.page} of ${p.pages}`;
  img.src=requested;
