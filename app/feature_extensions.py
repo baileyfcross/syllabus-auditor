@@ -259,3 +259,7 @@ def register(app):
     # Additional table extraction, source-monitor and audit-management features.
     from .quality_extensions import register_quality
     register_quality(app)
+
+    # Reusable instructor-field matching, per-course source checks and portable templates.
+    from .academic_extensions import register_academic
+    register_academic(app)

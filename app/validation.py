@@ -94,6 +94,30 @@ def _heading_like(value, kind):
     )
 
 
+def _explicit_heading_label(value, kind='paragraph'):
+    """Read a printed `Heading: explanatory text` as a heading plus its body.
+
+    Keep the text evidence in the original block and require the heading at the
+    beginning of a paragraph. The trailing explanation can be arbitrarily long
+    and must not be confused with the configured heading name. In contrast,
+    a passing mention buried inside prose or a row of unrelated table fields
+    is NOT a structural heading.
+    """
+    if kind not in ('heading', 'paragraph'):
+        return None
+    text = str(value or '').strip()
+    if not text or '\n' in text or ' | ' in text:
+        return None
+    split = re.match(r'^\s*[\*#•\-_]*\s*([^:\n]{2,105}?)\s*:\s*(.*)$', text)
+    if not split:
+        return None
+    label = _heading_line(split.group(1))
+    if (not label or len(label) > 90 or len(label.split()) > 12
+            or re.search(r'[.!?]\s*$', label)):
+        return None
+    return label
+
+
 def _instructor_label(value):
     """Normalize a template field label without treating [ ] as literal text."""
     text = re.sub(r'^[\s*#•\-_]+', '', str(value or '').strip())
@@ -180,51 +204,110 @@ def _locate_instructor_field(blocks, alternative_headings=None):
     return None
 
 
-# A wildcard is meaningful only when explicitly written at the END of a
-# configured heading, separated by whitespace: "Grading *", "Student **".
-# Formatting stars at the beginning of template text remain decoration.
-HEADING_CONNECTORS = {'and', 'or', 'the', 'of', 'for', 'a', 'an', 'to', 'in', 'on', 'with', 'at', 'by'}
-
-
-def _heading_words(value):
-    return [word for word in letters(str(value).replace('&', ' and ')).split()
-            if word not in HEADING_CONNECTORS]
+# Standalone * and ** in a configured heading use word-level Kleene-star
+# semantics: zero or more entire words (epsilon is allowed), before, between,
+# or after explicit words. An all-wildcard pattern is never accepted.
+# Decorative formatting such as **GRADING POLICY stays a literal heading.
 
 
 def _wildcard_pattern(heading):
-    raw = re.sub(r'^[\s*#•\-_]+', '', str(heading or '')).strip()
-    found = re.fullmatch(r'(.+?\S)\s+(\*{1,8})\s*', raw)
-    if not found:
-        return None
-    anchor = _heading_words(found.group(1))
-    return (anchor, len(found.group(2))) if anchor else None
+    """Parse a heading pattern containing word-level Kleene-star operators.
+
+    Each standalone group of one or more stars is one wildcard. Preserve the
+    order and exact spelling of all definite words. A pattern must contain at
+    least one definite word, and literal embedded '*' is not accepted. This
+    distinguishes `* Textbook *` from Markdown decoration `**GRADING POLICY`.
+    """
+    raw = str(heading or '').strip()
+    # Remove conventional *attached* Markdown emphasis markers; do NOT strip
+    # standalone leading star tokens (the previous bug with `* Textbook *`).
+    raw = re.sub(r'^[\s#•\-_]+', '', raw).strip()
+    raw = re.sub(r'^\*{2,}(?=[A-Za-z0-9])', '', raw)
+    raw = re.sub(r'(?<=[A-Za-z0-9])\*{2,}$', '', raw).strip()
+    tokens = []
+    wildcards = False
+    literals = 0
+    for fragment in raw.split():
+        if re.fullmatch(r'\*{1,8}', fragment):
+            wildcards = True
+            if not tokens or tokens[-1] != '*':
+                tokens.append('*')
+            continue
+        if '*' in fragment:
+            return None
+        words = letters(fragment.replace('&', ' and ')).split()
+        literals += len(words)
+        tokens.extend(words)
+    return tuple(tokens) if wildcards and literals else None
+
+
+def _compile_wildcard_heading(pattern):
+    """Compile full-heading word matching, including optional leading words.
+
+    Star is a sequence of complete normalized words; it never matches a
+    substring of a definite word (Textbook != Textbooks).
+    """
+    if not pattern or not any(word != '*' for word in pattern):
+        raise ValueError('Wildcard heading must include a definite word')
+    expression = ''
+    for i, word in enumerate(pattern):
+        if word == '*':
+            if i == 0:
+                expression += r'(?:[a-z0-9]+\s+)*'
+            else:
+                expression += r'(?:\s+[a-z0-9]+)*'
+        else:
+            expression += (r'\s+' if i and not (i == 1 and pattern[0] == '*') else '') + re.escape(word)
+    return re.compile(r'\A' + expression + r'\Z')
+
+
+def _heading_case_evidence(raw):
+    """Require heading-like typography for an unstyled, prefix-star PDF line.
+
+    A pattern starting with * could otherwise accept any short incidental body
+    text containing 'Textbook'. Explicit heading styles and `Heading: ...`
+    labels are independently recognized and do not use this fallback.
+    """
+    words = re.findall(r'[A-Za-z][A-Za-z0-9]*', raw)
+    if not words or len(words) > 12:
+        return False
+    if raw.isupper():
+        return True
+    connectors = {'and', 'or', 'of', 'the', 'a', 'an', 'for', 'to', 'in', 'on', 'with', 'at'}
+    substantial = [w for w in words if w.lower() not in connectors]
+    return bool(substantial and all(w[0].isupper() for w in substantial))
 
 
 def _locate_wildcard_heading(blocks, heading, is_alias=False):
-    """Count content words, ignoring *only* grammatical linking words.
+    """Locate complete headings using optional prefix/middle/suffix words.
 
-    A heading must start with all explicit tokens, in order. Wildcards match
-    between one and N additional significant words. No substring or body fuzzy
-    matches are accepted. This deliberately supports `Student **` matching
-    `Student Materials and Textbooks` (two significant trailing words).
+    Uses the printed label before `:` when explanatory prose shares a line,
+    and preserves the original full text and location as evidence. It does
+    not promote unrelated table rows or arbitrary narrative paragraphs.
     """
     pattern = _wildcard_pattern(heading)
     if not pattern:
         return None
-    explicit, slots = pattern
+    matcher = _compile_wildcard_heading(pattern)
+    starts_with_star = pattern[0] == '*'
     best = None
     for i, block in enumerate(blocks):
         raw = str(block.get('text') or '').strip()
-        if not raw or len(raw) > 125 or '\n' in raw:
+        if not raw or '\n' in raw:
             continue
-        # A table row with multiple values or a body sentence isn't a heading.
-        if block.get('kind') == 'table' or ' | ' in raw:
+        kind = block.get('kind', 'paragraph')
+        if kind == 'table' or ' | ' in raw:
             continue
-        if not _heading_like(raw, block.get('kind', 'paragraph')):
+        inline_label = _explicit_heading_label(raw, kind)
+        if inline_label is None and (len(raw) > 125 or not _heading_like(raw, kind)):
             continue
-        words = _heading_words(_heading_line(raw))
-        trailing = len(words) - len(explicit)
-        if words[:len(explicit)] != explicit or not 1 <= trailing <= slots:
+        # A leading star is necessarily broad; a short paragraph without a
+        # label is only evidence if it looks like a printed section heading.
+        if starts_with_star and inline_label is None and kind != 'heading':
+            if not _heading_case_evidence(raw):
+                continue
+        normalized = letters(_heading_line(inline_label or raw).replace('&', ' and '))
+        if not matcher.fullmatch(normalized):
             continue
         candidate = {'text':raw, 'location':block.get('location', ''),
                      'score':.99, 'index':i, 'alias_match':is_alias}
@@ -253,9 +336,13 @@ def _locate_heading(blocks, heading, alternative_headings=None):
             found = _locate_wildcard_heading(blocks, pattern, is_alias)
             if found:
                 return found
-    # A wildcard pattern must not fall back to ordinary fuzzy matching.
+    # A wildcard pattern must not fall back to fuzzy prose matching. However,
+    # explicitly configured *literal* alternative headings remain acceptable.
     if _wildcard_pattern(heading):
-        return None
+        literal_aliases = [alias for alias in (alternative_headings or [])
+                           if isinstance(alias, str) and alias.strip()
+                           and not _wildcard_pattern(alias)]
+        return _locate_heading(blocks, '', literal_aliases) if literal_aliases else None
     names=[(heading, False)]+[(v, True) for v in (alternative_headings or []) if isinstance(v,str) and v.strip()]
     wanted=[(letters(_heading_line(name).replace('&',' and ')),alias) for name,alias in names if letters(_heading_line(name).replace('&',' and '))]
     best=None
@@ -271,7 +358,27 @@ def _locate_heading(blocks, heading, alternative_headings=None):
         original=str(b.get('text') or '').strip()
         if not original or '\n' in original and len(original)>200:continue
         kind=b.get('kind','paragraph')
-        if not _heading_like(original,kind):continue
+        inline_label=_explicit_heading_label(original,kind)
+        if not inline_label and not _heading_like(original,kind):continue
+        # A heading and its descriptive paragraph can share a PDF/DOCX line.
+        # Compare only the leading label; preserve the full printed evidence
+        # and exact location. This works for every configured heading, not
+        # just a predefined "Grading Policy" special case.
+        if inline_label:
+            normalized_label=letters(inline_label.replace('&',' and '))
+            for target,alias in wanted:
+                if normalized_label==target:
+                    score=.99
+                elif (len(target)>=12 and len(normalized_label)>=12 and
+                      .75<=len(normalized_label)/len(target)<=1.35 and
+                      fuzz.ratio(normalized_label,target)/100>=.94):
+                    score=.94
+                else:
+                    continue
+                candidate={'text':original, 'location':b.get('location',''),
+                           'score':score, 'index':i,'alias_match':alias}
+                if best is None or (score,-i)>(best['score'],-best['index']):
+                    best=candidate
         # Validate actual label BEFORE its colon, preserving the filled-in
         # value as observed evidence. Never pass a random mention of the word.
         actual_label=re.match(r'^\s*[\*#•\-]*\s*([^:\n]{2,100})\s*:\s*(.*)$',original)

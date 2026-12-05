@@ -73,7 +73,7 @@ def test_wildcards_count_significant_words_not_connectors():
     assert _locate_heading(b,'Student **')['text']=='Student Materials'
     b2=blocks('Student Materials and Textbooks')
     assert _locate_heading(b2,'Student **')['text']=='Student Materials and Textbooks'
-    assert _locate_heading(b2,'Student *') is None
+    assert _locate_heading(b2,'Student *')['text']=='Student Materials and Textbooks'
 
 
 def test_wildcards_reject_body_mentions_and_partial_prefixes():
